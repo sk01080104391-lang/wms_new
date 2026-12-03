@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getRustApiUrl } from '../../../lib/rustApi';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 
 // 지원 택배사 목록

@@ -95,6 +95,11 @@ type ForecastData = {
   stockoutCount?: number;
   fulfilledOutboundCount?: number;
   stockoutUnits?: number;
+  onTimeDispatchRatePct?: number | null;
+  onTimeDispatchStatus?: string;
+  onTimeDispatchReason?: string;
+  onTimeDispatchCount?: number;
+  totalSlaDispatchCount?: number;
   items: ForecastItem[];
 };
 
@@ -1300,7 +1305,14 @@ export default function InventoryDashboard() {
           <p className="text-[11px] text-textMuted">최근 3년 출고 이력으로 학습하고 마지막 180일을 학습에서 제외해 검증합니다. WAPE는 전체 출고량 대비 절대 오차이며, 개선율은 28일 평균 기준선 대비 오차 감소 비율입니다. 0 출고일도 오차에 포함합니다.</p>
           <p className="mt-1 text-[11px] text-textMuted">모델 학습 표본 {forecastData?.itemsWithEvaluableWape ?? 0}개 품목 · 최소 학습 창 {forecastData?.minimumTrainingSamples ?? 60}개. 과거 백테스트는 미래 성능을 보장하지 않습니다.</p>
         </div>
-        <div className="border-b border-gray-200 dark:border-gray-800 pb-3 text-xs"><strong>적시 출고율: 산출 불가</strong><p className="mt-1 text-textMuted">출고 요청별 약속 시각과 실제 출고 시각을 연결해 기록해야 계산할 수 있습니다.</p></div>
+        <div className="border-b border-gray-200 dark:border-gray-800 pb-3 text-xs">
+          <strong>
+            적시 출고율: {forecastData?.onTimeDispatchRatePct == null ? '산출 불가' : `${forecastData.onTimeDispatchRatePct.toFixed(1)}% (${forecastData.onTimeDispatchCount ?? 0}/${forecastData.totalSlaDispatchCount ?? 0}건)`}
+          </strong>
+          <p className="mt-1 text-textMuted">
+            {forecastData?.onTimeDispatchReason || '평일 14:00 이전 주문은 당일 18:00, 이후·주말 주문은 다음 영업일 18:00 기준입니다. 배송 관리에서 운송장을 등록하면 자동 계산됩니다.'}
+          </p>
+        </div>
       </section>
 
       {/* 1. 수기 재고 품목 추가 모달 (창고 관리자 전용) */}

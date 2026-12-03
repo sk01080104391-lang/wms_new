@@ -577,9 +577,21 @@ struct DeliveryRecord {
     status_code: String,
     current_location: String,
     delivered_at: Option<DateTime<Utc>>,
+    ordered_at: Option<DateTime<Utc>>,
+    promised_at: Option<DateTime<Utc>>,
+    dispatched_at: Option<DateTime<Utc>>,
+    deduct_stock: bool,
+    line_items: Value,
     tracking_details: Value,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+struct CreateDeliveryLineItem {
+    #[serde(alias = "itemId")]
+    item_id: Uuid,
+    quantity: Decimal,
 }
 
 #[derive(Deserialize)]
@@ -592,6 +604,13 @@ struct CreateDelivery {
     item_name: Option<String>,
     sender_name: Option<String>,
     receiver_name: Option<String>,
+    #[serde(alias = "orderedAt")]
+    ordered_at: Option<DateTime<Utc>>,
+    #[serde(alias = "dispatchedAt")]
+    dispatched_at: Option<DateTime<Utc>>,
+    #[serde(alias = "deductStock")]
+    deduct_stock: Option<bool>,
+    items: Option<Vec<CreateDeliveryLineItem>>,
 }
 
 #[derive(Deserialize)]
@@ -746,6 +765,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .execute(pool)
         .await?;
         sqlx::query("ALTER TABLE delivery_tracking ALTER COLUMN warehouse_id SET NOT NULL")
+            .execute(pool)
+            .await?;
+        sqlx::query("ALTER TABLE delivery_tracking ADD COLUMN IF NOT EXISTS ordered_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS promised_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS deduct_stock BOOLEAN NOT NULL DEFAULT FALSE, ADD COLUMN IF NOT EXISTS line_items JSONB NOT NULL DEFAULT '[]'::jsonb")
+            .execute(pool)
+            .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS delivery_tracking_warehouse_sla_idx ON delivery_tracking (warehouse_id, promised_at, dispatched_at)")
             .execute(pool)
             .await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS inventory_movements (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), warehouse_id TEXT NOT NULL REFERENCES warehouses(id) ON DELETE CASCADE, inventory_item_id UUID NOT NULL REFERENCES inventory_items(id) ON DELETE CASCADE, item_name TEXT NOT NULL, movement_type TEXT NOT NULL CHECK (movement_type IN ('initial', 'inbound', 'outbound', 'adjustment', 'vision_estimate')), quantity_delta BIGINT NOT NULL, balance_after BIGINT NOT NULL CHECK (balance_after >= 0), note TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT now())")
@@ -2899,6 +2924,41 @@ async fn list_inventory_forecast(
         )
     };
 
+    let (total_sla_dispatch_count, on_time_dispatch_count) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT COUNT(*)::bigint,
+                COUNT(*) FILTER (WHERE dispatched_at <= promised_at)::bigint
+           FROM delivery_tracking
+          WHERE warehouse_id = $1
+            AND promised_at IS NOT NULL
+            AND dispatched_at IS NOT NULL
+            AND COALESCE(ordered_at, created_at) >= now() - ($2::int * interval '1 day')",
+    )
+    .bind(&warehouse_id)
+    .bind(history_days)
+    .fetch_one(&db)
+    .await
+    .unwrap_or((0, 0));
+    let (on_time_dispatch_rate_pct, on_time_dispatch_status, on_time_dispatch_reason) =
+        if total_sla_dispatch_count > 0 {
+            let rate = (Decimal::from(on_time_dispatch_count) * Decimal::from(100u32)
+                / Decimal::from(total_sla_dispatch_count))
+            .round_dp(2);
+            (
+                Some(rate),
+                "measured",
+                format!(
+                    "전체 SLA 출고 {}건 중 약속 마감 준수 {}건 (평일 14:00 이전 주문 당일 18:00 출고 기준)",
+                    total_sla_dispatch_count, on_time_dispatch_count
+                ),
+            )
+        } else {
+            (
+                None,
+                "not_measurable",
+                "주문 시각·약속 출고 시각이 연결된 운송장 출고 기록이 아직 없습니다. 배송 관리에서 운송장을 등록하면 자동 계산됩니다.".to_string(),
+            )
+        };
+
     Ok(Json(serde_json::json!({
         "model": if rf_active { "SmartCore Random Forest (24 trees, 90d lookback)" } else { "28-day moving-average baseline" },
         "modelType": if rf_active { "random_forest" } else { "baseline_regression" },
@@ -2924,6 +2984,11 @@ async fn list_inventory_forecast(
         "stockoutCount": stockout_count,
         "fulfilledOutboundCount": fulfilled_outbound_count,
         "stockoutUnits": stockout_units,
+        "onTimeDispatchRatePct": on_time_dispatch_rate_pct,
+        "onTimeDispatchStatus": on_time_dispatch_status,
+        "onTimeDispatchReason": on_time_dispatch_reason,
+        "onTimeDispatchCount": on_time_dispatch_count,
+        "totalSlaDispatchCount": total_sla_dispatch_count,
         "items": items
     })))
 }
@@ -3085,13 +3150,14 @@ fn next_delivery_state(current: &str) -> Result<(&'static str, &'static str, boo
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_approved_movement_changes, calculate_safety_stock, calculate_zone_occupancy,
-        classify_stock, delivery_warehouse_scope, evaluate_demand_forest, find_zone_item_conflict,
-        list_inventory_forecast, list_inventory_ledger, load_safety_stock_history,
-        next_delivery_state, normalize_zone_items, rebuild_movement_balances,
-        replay_movement_balances, safety_stock_data_is_eligible, submit_movement_import,
-        AnalysisResult, AppState, ApprovedMovementInsert, AuthenticatedUser, ForecastQuery,
-        HistoricalMovementImport, HistoricalMovementRow, MovementQuery, StatusCode, VisualFeatures,
+        apply_approved_movement_changes, calculate_promised_dispatch_kst, calculate_safety_stock,
+        calculate_zone_occupancy, classify_stock, delivery_warehouse_scope,
+        evaluate_demand_forest, find_zone_item_conflict, list_inventory_forecast,
+        list_inventory_ledger, load_safety_stock_history, next_delivery_state,
+        normalize_zone_items, rebuild_movement_balances, replay_movement_balances,
+        safety_stock_data_is_eligible, submit_movement_import, AnalysisResult, AppState,
+        ApprovedMovementInsert, AuthenticatedUser, ForecastQuery, HistoricalMovementImport,
+        HistoricalMovementRow, MovementQuery, StatusCode, VisualFeatures,
     };
     use chrono::Datelike;
     use rust_decimal::Decimal;
@@ -3183,6 +3249,30 @@ mod tests {
             ..manager_without_warehouse
         };
         assert_eq!(delivery_warehouse_scope(&server_admin).unwrap(), None);
+    }
+
+    #[test]
+    fn kst_cutoff_sla_computes_same_day_or_next_business_day_1800() {
+        use chrono::TimeZone;
+        let kst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+
+        let thu_before = kst.with_ymd_and_hms(2026, 12, 3, 13, 59, 0).unwrap().with_timezone(&chrono::Utc);
+        let expected_thu = kst.with_ymd_and_hms(2026, 12, 3, 18, 0, 0).unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(calculate_promised_dispatch_kst(thu_before), expected_thu);
+
+        let thu_after = kst.with_ymd_and_hms(2026, 12, 3, 14, 0, 0).unwrap().with_timezone(&chrono::Utc);
+        let expected_fri = kst.with_ymd_and_hms(2026, 12, 4, 18, 0, 0).unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(calculate_promised_dispatch_kst(thu_after), expected_fri);
+
+        let fri_after = kst.with_ymd_and_hms(2026, 12, 4, 14, 5, 0).unwrap().with_timezone(&chrono::Utc);
+        let expected_mon = kst.with_ymd_and_hms(2026, 12, 7, 18, 0, 0).unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(calculate_promised_dispatch_kst(fri_after), expected_mon);
+
+        let sat = kst.with_ymd_and_hms(2026, 12, 5, 11, 0, 0).unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(calculate_promised_dispatch_kst(sat), expected_mon);
+
+        let sun = kst.with_ymd_and_hms(2026, 12, 6, 21, 0, 0).unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(calculate_promised_dispatch_kst(sun), expected_mon);
     }
 
     #[test]
@@ -4464,7 +4554,7 @@ async fn list_delivery(
     let db = state.db.ok_or_else(database_not_configured)?;
     let warehouse_scope = delivery_warehouse_scope(&user)?;
     let rows = sqlx::query_as::<_, DeliveryRecord>(
-        "SELECT id, warehouse_id, invoice_no, carrier_code, carrier_name, item_name, sender_name, receiver_name, status, status_code, current_location, delivered_at, tracking_details, created_at, updated_at
+        "SELECT id, warehouse_id, invoice_no, carrier_code, carrier_name, item_name, sender_name, receiver_name, status, status_code, current_location, delivered_at, ordered_at, promised_at, dispatched_at, deduct_stock, line_items, tracking_details, created_at, updated_at
          FROM delivery_tracking WHERE ($1::text IS NULL OR warehouse_id = $1) AND (delivered_at IS NULL OR delivered_at > now() - interval '24 hours') ORDER BY created_at DESC",
     ).bind(warehouse_scope).fetch_all(&db).await.map_err(internal_error)?;
     Ok(Json(rows))
@@ -4483,6 +4573,29 @@ fn delivery_warehouse_scope(
             )
         })
     }
+}
+
+fn calculate_promised_dispatch_kst(ordered_at: DateTime<Utc>) -> DateTime<Utc> {
+    use chrono::{Duration, FixedOffset, NaiveTime, TimeZone, Weekday};
+    let kst = FixedOffset::east_opt(9 * 3600).expect("valid KST offset");
+    let local = ordered_at.with_timezone(&kst);
+    let mut promise_date = local.date_naive();
+    let weekday = local.weekday();
+    if weekday == Weekday::Sat {
+        promise_date += Duration::days(2);
+    } else if weekday == Weekday::Sun {
+        promise_date += Duration::days(1);
+    } else if local.time() >= NaiveTime::from_hms_opt(14, 0, 0).expect("valid cutoff") {
+        promise_date = match weekday {
+            Weekday::Fri => promise_date + Duration::days(3),
+            _ => promise_date + Duration::days(1),
+        };
+    }
+    let promise_naive = promise_date.and_hms_opt(18, 0, 0).expect("valid 18:00");
+    kst.from_local_datetime(&promise_naive)
+        .single()
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or(ordered_at)
 }
 
 async fn create_delivery(
@@ -4514,12 +4627,240 @@ async fn create_delivery(
             )
         })?
     };
+
+    let deduct_stock = input.deduct_stock.unwrap_or(false);
+    let mut merged_items: std::collections::BTreeMap<Uuid, Decimal> = std::collections::BTreeMap::new();
+    for entry in input.items.unwrap_or_default() {
+        if entry.quantity <= Decimal::ZERO {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "출고 수량은 0보다 커야 합니다.".to_string(),
+            ));
+        }
+        *merged_items.entry(entry.item_id).or_insert(Decimal::ZERO) += entry.quantity;
+    }
+    if deduct_stock && merged_items.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "재고 연동 출고를 사용하려면 출고할 품목과 수량을 최소 1개 이상 선택해주세요.".to_string(),
+        ));
+    }
+
+    let ordered_at = input.ordered_at.unwrap_or_else(Utc::now);
+    let promised_at = calculate_promised_dispatch_kst(ordered_at);
+    let dispatched_at = input.dispatched_at.unwrap_or_else(Utc::now);
+    let carrier_code = input
+        .carrier_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("04")
+        .to_string();
+    let carrier_name = input
+        .carrier_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("CJ대한통운")
+        .to_string();
+    let sender_name = input
+        .sender_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("WMS 스마트 물류센터")
+        .to_string();
+    let receiver_name = input
+        .receiver_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("고객님")
+        .to_string();
+
+    let mut transaction = db.begin().await.map_err(internal_error)?;
+    let mut line_snapshots: Vec<Value> = Vec::new();
+    let mut summary_parts: Vec<String> = Vec::new();
+
+    for (item_id, quantity) in &merged_items {
+        let existing = sqlx::query_as::<_, (String, Decimal, Decimal, String, String, i32, Decimal)>(
+            "SELECT name, current, safe, unit, safety_stock_mode, safety_stock_lead_time_days, safety_stock_service_level
+             FROM inventory_items WHERE id = $1 AND warehouse_id = $2 AND archived_at IS NULL FOR UPDATE",
+        )
+        .bind(item_id)
+        .bind(&warehouse_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "선택한 재고 품목을 찾을 수 없습니다.".to_string(),
+            )
+        })?;
+
+        let (item_name_db, current_qty, safe_qty, unit, safety_mode, lead_time_days, service_level) = existing;
+        line_snapshots.push(serde_json::json!({
+            "itemId": item_id,
+            "itemName": item_name_db,
+            "quantity": quantity,
+            "unit": unit,
+        }));
+        summary_parts.push(format!("{item_name_db} {}{}", quantity.round_dp(2).normalize(), unit));
+
+        if deduct_stock {
+            let next_current = current_qty - *quantity;
+            if next_current < Decimal::ZERO {
+                let shortfall = -next_current;
+                drop(transaction);
+                let _ = sqlx::query(
+                    "INSERT INTO inventory_stockout_events (warehouse_id,inventory_item_id,item_name,requested_quantity,available_quantity,shortfall_quantity,note,reference,source,actor_id,actor_email,occurred_at)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'delivery',$9,$10,$11)",
+                )
+                .bind(&warehouse_id)
+                .bind(item_id)
+                .bind(&item_name_db)
+                .bind(*quantity)
+                .bind(current_qty)
+                .bind(shortfall)
+                .bind(format!("운송장 출고 재고 부족 ({carrier_name} {invoice})"))
+                .bind(&invoice)
+                .bind(&user.id)
+                .bind(&user.email)
+                .bind(ordered_at)
+                .execute(&db)
+                .await;
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "재고 부족으로 운송장을 출고 등록할 수 없습니다 ({item_name_db}: 현재 {}, 요청 {}). 미충족 주문이 품절 기록에 저장되었습니다.",
+                        current_qty.round_dp(2).normalize(),
+                        quantity.round_dp(2).normalize()
+                    ),
+                ));
+            }
+
+            let delta = -*quantity;
+            let (status, status_label, diff_text, recommendation) =
+                classify_stock(next_current, safe_qty, &unit);
+            sqlx::query(
+                "UPDATE inventory_items SET current=$1,status=$2,status_label=$3,diff_text=$4,recommendation=$5,updated_at=now()
+                 WHERE id=$6 AND warehouse_id=$7",
+            )
+            .bind(next_current)
+            .bind(status)
+            .bind(status_label)
+            .bind(diff_text)
+            .bind(recommendation)
+            .bind(item_id)
+            .bind(&warehouse_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(internal_error)?;
+
+            let movement_note = format!("운송장 출고 ({carrier_name} {invoice}) · 수령인: {receiver_name}");
+            sqlx::query(
+                "INSERT INTO inventory_movements (warehouse_id,inventory_item_id,item_name,movement_type,quantity_delta,balance_after,note,source,actor_id,actor_email,created_at)
+                 VALUES ($1,$2,$3,'outbound',$4,$5,$6,'delivery',$7,$8,$9)",
+            )
+            .bind(&warehouse_id)
+            .bind(item_id)
+            .bind(&item_name_db)
+            .bind(delta)
+            .bind(next_current)
+            .bind(&movement_note)
+            .bind(&user.id)
+            .bind(&user.email)
+            .bind(dispatched_at)
+            .execute(&mut *transaction)
+            .await
+            .map_err(internal_error)?;
+
+            if safety_mode == "auto" {
+                let daily = load_safety_stock_history(&mut transaction, *item_id)
+                    .await
+                    .map_err(internal_error)?;
+                let active_days = daily.iter().filter(|value| **value > Decimal::ZERO).count();
+                if safety_stock_data_is_eligible(daily.len(), active_days) {
+                    if let Some(recommended) =
+                        calculate_safety_stock(&daily, lead_time_days, service_level)
+                    {
+                        let (st, st_label, d_text, rec) =
+                            classify_stock(next_current, recommended, &unit);
+                        sqlx::query(
+                            "UPDATE inventory_items SET safe=$1,status=$2,status_label=$3,diff_text=$4,recommendation=$5,updated_at=now()
+                             WHERE id=$6 AND warehouse_id=$7",
+                        )
+                        .bind(recommended)
+                        .bind(st)
+                        .bind(st_label)
+                        .bind(d_text)
+                        .bind(rec)
+                        .bind(item_id)
+                        .bind(&warehouse_id)
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(internal_error)?;
+                    }
+                }
+            }
+
+            sqlx::query(
+                "INSERT INTO inventory_audit_events (warehouse_id,actor_id,actor_email,action,entity_type,entity_id,before_data,after_data,reason,source)
+                 VALUES ($1,$2,$3,'outbound','inventory_item',$4,$5,$6,$7,'delivery')",
+            )
+            .bind(&warehouse_id)
+            .bind(&user.id)
+            .bind(&user.email)
+            .bind(item_id.to_string())
+            .bind(serde_json::json!({"current": current_qty, "invoiceNo": &invoice}))
+            .bind(serde_json::json!({"current": next_current, "delta": delta, "invoiceNo": &invoice}))
+            .bind(&movement_note)
+            .execute(&mut *transaction)
+            .await
+            .map_err(internal_error)?;
+        }
+    }
+
+    let display_item_name = if let Some(first) = summary_parts.first() {
+        if summary_parts.len() > 1 {
+            format!("{} 외 {}건", first, summary_parts.len() - 1)
+        } else {
+            first.clone()
+        }
+    } else {
+        input
+            .item_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("물류 출고건")
+            .to_string()
+    };
+    let line_items_json = Value::Array(line_snapshots);
+
     let row = sqlx::query_as::<_, DeliveryRecord>(
-        "INSERT INTO delivery_tracking (warehouse_id, invoice_no, carrier_code, carrier_name, item_name, sender_name, receiver_name, status, status_code, current_location)
-         VALUES ($1, $2, COALESCE($3, '04'), COALESCE($4, 'CJ대한통운'), COALESCE($5, '물류 출고건'), COALESCE($6, 'WMS 스마트 물류센터'), COALESCE($7, '고객님'), '상품인수', 'AT_PICKUP', '배송 접수처')
-         RETURNING id, warehouse_id, invoice_no, carrier_code, carrier_name, item_name, sender_name, receiver_name, status, status_code, current_location, delivered_at, tracking_details, created_at, updated_at",
-    ).bind(warehouse_id).bind(invoice).bind(input.carrier_code).bind(input.carrier_name).bind(input.item_name).bind(input.sender_name).bind(input.receiver_name)
-    .fetch_one(&db).await.map_err(internal_error)?;
+        "INSERT INTO delivery_tracking (warehouse_id, invoice_no, carrier_code, carrier_name, item_name, sender_name, receiver_name, status, status_code, current_location, ordered_at, promised_at, dispatched_at, deduct_stock, line_items)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, '상품인수', 'AT_PICKUP', '배송 접수처', $8, $9, $10, $11, $12)
+         RETURNING id, warehouse_id, invoice_no, carrier_code, carrier_name, item_name, sender_name, receiver_name, status, status_code, current_location, delivered_at, ordered_at, promised_at, dispatched_at, deduct_stock, line_items, tracking_details, created_at, updated_at",
+    )
+    .bind(&warehouse_id)
+    .bind(&invoice)
+    .bind(&carrier_code)
+    .bind(&carrier_name)
+    .bind(&display_item_name)
+    .bind(&sender_name)
+    .bind(&receiver_name)
+    .bind(ordered_at)
+    .bind(promised_at)
+    .bind(dispatched_at)
+    .bind(deduct_stock)
+    .bind(&line_items_json)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(internal_error)?;
+
+    transaction.commit().await.map_err(internal_error)?;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -4709,9 +5050,16 @@ async fn track_delivery(
         })
         .unwrap_or_else(|| status_label.clone());
 
+    let pickup_dispatched_at = details
+        .first()
+        .and_then(|d| d.get("time"))
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+
     let details_json = Value::Array(details);
-    let result = sqlx::query("UPDATE delivery_tracking SET tracking_details = $1, current_location = $2, status = $3, status_code = $4, delivered_at = CASE WHEN $5 THEN COALESCE(delivered_at, now()) ELSE NULL END, updated_at = now() WHERE id = $6 AND warehouse_id = $7")
-        .bind(&details_json).bind(&current_location).bind(&status_label).bind(status_code).bind(is_delivered).bind(input.id).bind(&delivery.2)
+    let result = sqlx::query("UPDATE delivery_tracking SET tracking_details = $1, current_location = $2, status = $3, status_code = $4, delivered_at = CASE WHEN $5 THEN COALESCE(delivered_at, now()) ELSE NULL END, dispatched_at = COALESCE($8, dispatched_at), updated_at = now() WHERE id = $6 AND warehouse_id = $7")
+        .bind(&details_json).bind(&current_location).bind(&status_label).bind(status_code).bind(is_delivered).bind(input.id).bind(&delivery.2).bind(pickup_dispatched_at)
         .execute(&db).await.map_err(internal_error)?;
 
     if result.rows_affected() == 0 {

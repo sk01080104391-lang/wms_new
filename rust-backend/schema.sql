@@ -207,6 +207,11 @@ CREATE TABLE IF NOT EXISTS delivery_tracking (
     status_code TEXT NOT NULL,
     current_location TEXT NOT NULL,
     delivered_at TIMESTAMPTZ,
+    ordered_at TIMESTAMPTZ,
+    promised_at TIMESTAMPTZ,
+    dispatched_at TIMESTAMPTZ,
+    deduct_stock BOOLEAN NOT NULL DEFAULT FALSE,
+    line_items JSONB NOT NULL DEFAULT '[]'::jsonb,
     tracking_details JSONB NOT NULL DEFAULT '[]'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -214,6 +219,16 @@ CREATE TABLE IF NOT EXISTS delivery_tracking (
 
 CREATE INDEX IF NOT EXISTS delivery_tracking_warehouse_idx
     ON delivery_tracking (warehouse_id, created_at DESC);
+
+ALTER TABLE delivery_tracking
+    ADD COLUMN IF NOT EXISTS ordered_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS promised_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS deduct_stock BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS line_items JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE INDEX IF NOT EXISTS delivery_tracking_warehouse_sla_idx
+    ON delivery_tracking (warehouse_id, promised_at, dispatched_at);
 
 CREATE TABLE IF NOT EXISTS inventory_stockout_events (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
