@@ -3086,12 +3086,12 @@ fn next_delivery_state(current: &str) -> Result<(&'static str, &'static str, boo
 mod tests {
     use super::{
         apply_approved_movement_changes, calculate_safety_stock, calculate_zone_occupancy,
-        classify_stock, delivery_warehouse_scope, evaluate_demand_forest, list_inventory_forecast,
-        list_inventory_ledger, load_safety_stock_history, next_delivery_state, AnalysisResult,
-        VisualFeatures,
-        rebuild_movement_balances, replay_movement_balances, safety_stock_data_is_eligible,
-        submit_movement_import, AppState, ApprovedMovementInsert, AuthenticatedUser, ForecastQuery,
-        HistoricalMovementImport, HistoricalMovementRow, MovementQuery, StatusCode,
+        classify_stock, delivery_warehouse_scope, evaluate_demand_forest, find_zone_item_conflict,
+        list_inventory_forecast, list_inventory_ledger, load_safety_stock_history,
+        next_delivery_state, normalize_zone_items, rebuild_movement_balances,
+        replay_movement_balances, safety_stock_data_is_eligible, submit_movement_import,
+        AnalysisResult, AppState, ApprovedMovementInsert, AuthenticatedUser, ForecastQuery,
+        HistoricalMovementImport, HistoricalMovementRow, MovementQuery, StatusCode, VisualFeatures,
     };
     use chrono::Datelike;
     use rust_decimal::Decimal;
@@ -3202,6 +3202,27 @@ mod tests {
         assert_eq!(
             calculate_zone_occupancy(Decimal::from(3), Decimal::ZERO),
             (0.0, "warning", "용량 초과")
+        );
+    }
+
+    #[test]
+    fn zone_item_assignment_prevents_cross_zone_duplicates_case_insensitively() {
+        let normalized = normalize_zone_items(Some(&serde_json::json!(["  코트  ", "코트", "", "니트"])));
+        assert_eq!(normalized, vec!["코트".to_string(), "니트".to_string()]);
+
+        let other_zones = vec![
+            ("ZONE_A1".to_string(), serde_json::json!(["코트", "삭제된품목"])),
+            ("ZONE_B1".to_string(), serde_json::json!(["슬랙스"])),
+        ];
+        let active_items = vec!["코트".to_string(), "니트".to_string(), "슬랙스".to_string()];
+
+        assert_eq!(
+            find_zone_item_conflict(&["니트".into(), "코트".into()], &other_zones, Some(&active_items)),
+            Some(("ZONE_A1".to_string(), "코트".to_string()))
+        );
+        assert_eq!(
+            find_zone_item_conflict(&["니트".into(), "삭제된품목".into()], &other_zones, Some(&active_items)),
+            None
         );
     }
 
@@ -4202,23 +4223,104 @@ async fn list_zones(
     Ok(Json(zones))
 }
 
+fn normalize_zone_items(items: Option<&Value>) -> Vec<String> {
+    let mut normalized = Vec::new();
+    let Some(array) = items.and_then(Value::as_array) else {
+        return normalized;
+    };
+    for value in array {
+        let Some(name) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !normalized
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(name))
+        {
+            normalized.push(name.to_string());
+        }
+    }
+    normalized
+}
+
+fn find_zone_item_conflict(
+    requested_items: &[String],
+    other_zones: &[(String, Value)],
+    active_items: Option<&[String]>,
+) -> Option<(String, String)> {
+    if requested_items.is_empty() {
+        return None;
+    }
+    for (zone_id, items_val) in other_zones {
+        let Some(zone_items) = items_val.as_array() else {
+            continue;
+        };
+        for entry in zone_items {
+            let Some(other_item) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if let Some(active) = active_items {
+                if !active.iter().any(|name| name.eq_ignore_ascii_case(other_item)) {
+                    continue;
+                }
+            }
+            if requested_items
+                .iter()
+                .any(|req| req.eq_ignore_ascii_case(other_item))
+            {
+                return Some((zone_id.clone(), other_item.to_string()));
+            }
+        }
+    }
+    None
+}
+
 async fn save_zone(
     State(state): State<AppState>,
     Json(input): Json<SaveZone>,
 ) -> Result<Json<ZoneRecord>, (StatusCode, String)> {
     let db = state.db.ok_or_else(database_not_configured)?;
-    if input.id.trim().is_empty() || input.name.trim().is_empty() {
+    let zone_id = input.id.trim().to_string();
+    let zone_name = input.name.trim().to_string();
+    if zone_id.is_empty() || zone_name.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             "id와 name은 필수입니다.".to_string(),
         ));
     }
+    let normalized_items = normalize_zone_items(input.items.as_ref());
+    if !normalized_items.is_empty() {
+        let other_zones = sqlx::query_as::<_, (String, Value)>(
+            "SELECT id, items FROM warehouse_zones WHERE warehouse_id = $1 AND id <> $2",
+        )
+        .bind(&input.warehouse_id)
+        .bind(&zone_id)
+        .fetch_all(&db)
+        .await
+        .map_err(internal_error)?;
+        let active_items = sqlx::query_scalar::<_, String>(
+            "SELECT name FROM inventory_items WHERE warehouse_id = $1 AND archived_at IS NULL",
+        )
+        .bind(&input.warehouse_id)
+        .fetch_all(&db)
+        .await
+        .map_err(internal_error)?;
+        let active_filter = (!active_items.is_empty()).then_some(active_items.as_slice());
+        if let Some((conflict_zone, conflict_item)) =
+            find_zone_item_conflict(&normalized_items, &other_zones, active_filter)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("이미 다른 구역({conflict_zone})에 할당된 품목은 중복 배치할 수 없습니다: {conflict_item}"),
+            ));
+        }
+    }
+    let items_json = Value::from(normalized_items);
     let zone = sqlx::query_as::<_, ZoneRecord>(
            "INSERT INTO warehouse_zones (id,warehouse_id,name,state,state_label,temp,items,capacity,capacity_unit)
             VALUES ($1,$2,$3,COALESCE($4,'normal'),COALESCE($5,'정상'),COALESCE($6,'-20°C'),COALESCE($7,'[]'::jsonb),COALESCE($8,100000),COALESCE($9,'톤'))
             ON CONFLICT (warehouse_id,id) DO UPDATE SET name=EXCLUDED.name,state=EXCLUDED.state,state_label=EXCLUDED.state_label,temp=EXCLUDED.temp,items=EXCLUDED.items,capacity=EXCLUDED.capacity,capacity_unit=EXCLUDED.capacity_unit,updated_at=now()
             RETURNING id,warehouse_id,name,state,state_label,temp,items,capacity,capacity_unit,0::numeric AS current_stock_sum,1.0::float8 AS empty_ratio,updated_at",
-        ).bind(input.id).bind(input.warehouse_id).bind(input.name).bind(input.state).bind(input.state_label).bind(input.temp).bind(input.items).bind(input.capacity).bind(input.capacity_unit)
+        ).bind(zone_id).bind(input.warehouse_id).bind(zone_name).bind(input.state).bind(input.state_label).bind(input.temp).bind(items_json).bind(input.capacity).bind(input.capacity_unit)
     .fetch_one(&db).await.map_err(internal_error)?;
     Ok(Json(zone))
 }
