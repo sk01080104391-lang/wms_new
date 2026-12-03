@@ -90,7 +90,11 @@ type ForecastData = {
   relativeImprovementPct: number | null;
   horizonBacktests?: Array<{ horizonDays: number; sampleCount: number; wapePct: number | null; baselineWapePct: number | null; relativeImprovementPct: number | null; forecastVolume: number }>;
   stockoutRatePct: number | null;
+  stockoutMetricStatus?: string;
   stockoutMetricReason: string;
+  stockoutCount?: number;
+  fulfilledOutboundCount?: number;
+  stockoutUnits?: number;
   items: ForecastItem[];
 };
 
@@ -1158,8 +1162,14 @@ export default function InventoryDashboard() {
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <p className="text-xs font-bold uppercase text-primary">Demand forecast</p>
-            <h2 className="text-xl font-bold text-textMain dark:text-white">출고 수요예측 · 28일 기준선 모델</h2>
-            <p className="mt-1 text-xs text-textMuted">최근 28일 평균 출고량을 기준으로 향후 1·7·30일 수요를 추정합니다. 실제 장부 기반의 단순하고 안정적인 기준 예측입니다.</p>
+            <h2 className="text-xl font-bold text-textMain dark:text-white">
+              {forecastData?.modelType === 'random_forest' ? '출고 수요예측 · Random Forest 학습모델' : '출고 수요예측 · 28일 기준선 모델'}
+            </h2>
+            <p className="mt-1 text-xs text-textMuted">
+              {forecastData?.modelType === 'random_forest'
+                ? '최근 90일 시차·계절성·요일 패턴을 학습한 Random Forest 모델로 향후 1·7·30일 수요를 예측합니다.'
+                : '최근 28일 평균 출고량을 기준으로 향후 1·7·30일 수요를 추정합니다. 실제 장부 기반의 단순하고 안정적인 기준 예측입니다.'}
+            </p>
           </div>
           <span className={`rounded-lg px-3 py-2 text-xs font-bold ${forecastData?.status === 'measured' ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-800'}`}>
             {forecastData?.status === 'measured' ? '백테스트 가능' : '실측 데이터 부족'}
@@ -1173,16 +1183,16 @@ export default function InventoryDashboard() {
           </div>
           <div className="border border-gray-200 dark:border-gray-800 rounded-xl p-4">
             <p className="text-xs text-textMuted">품절률 KPI</p>
-            <p className="mt-2 text-lg font-bold">산출 불가</p>
+            <p className="mt-2 text-lg font-bold">{forecastData?.stockoutRatePct == null ? '산출 불가' : `${forecastData.stockoutRatePct.toFixed(1)}%`}</p>
             <p className="text-xs text-textMuted">{forecastData?.stockoutMetricReason || '품절로 처리하지 못한 주문이나 출고 요청 기록이 없습니다.'}</p>
             <p className="mt-2 text-xs font-semibold">현재 재고 0 품목 비율: {!inventoryMetricsAvailable || items.length === 0 ? '측정 불가' : `${(items.filter((item) => item.current === 0).length / items.length * 100).toFixed(1)}% (${items.filter((item) => item.current === 0).length}/${items.length})`}</p>
-            <p className="text-[11px] text-textMuted">현재 시점의 품목 비율이며, 주문 미충족 기준 품절률은 아닙니다.</p>
+            <p className="text-[11px] text-textMuted">현재 시점의 품목 비율이며, 주문 미충족 기준 품절률과 구분해 표시합니다.</p>
           </div>
           <div className="border border-gray-200 dark:border-gray-800 rounded-xl p-4">
             <p className="text-xs text-textMuted">품목별 AI 출고 예측</p>
             {forecastData?.items.length ? (
               <div className="mt-2 max-h-36 overflow-auto"><table className="w-full text-xs"><thead className="text-textMuted"><tr><th className="py-1 text-left">품목</th><th className="text-right">1일</th><th className="text-right">7일</th><th className="text-right">30일</th></tr></thead><tbody>
-                {forecastData.items.slice(0, 8).map((forecast) => <tr key={forecast.itemId} className="border-t border-gray-100 dark:border-gray-800"><td className="max-w-[100px] truncate py-1">{forecast.itemName}</td><td className="text-right font-mono">{forecast.forecastOutflow1d == null ? '—' : formatQty(forecast.forecastOutflow1d)}</td><td className="text-right font-mono">{forecast.forecastOutflow7d == null ? '—' : formatQty(forecast.forecastOutflow7d)}</td><td className="text-right font-mono">{forecast.forecastOutflow30d == null ? '—' : formatQty(forecast.forecastOutflow30d)}</td></tr>)}
+                {forecastData.items.map((forecast) => <tr key={forecast.itemId} className="border-t border-gray-100 dark:border-gray-800"><td className="max-w-[100px] truncate py-1">{forecast.itemName}</td><td className="text-right font-mono">{forecast.forecastOutflow1d == null ? '—' : formatQty(forecast.forecastOutflow1d)}</td><td className="text-right font-mono">{forecast.forecastOutflow7d == null ? '—' : formatQty(forecast.forecastOutflow7d)}</td><td className="text-right font-mono">{forecast.forecastOutflow30d == null ? '—' : formatQty(forecast.forecastOutflow30d)}</td></tr>)}
               </tbody></table></div>
             ) : <p className="mt-2 text-xs text-textMuted">활성 품목 또는 장부가 없습니다.</p>}
           </div>

@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS inventory_movement_import_rows (
     inventory_item_id UUID NOT NULL REFERENCES inventory_items(id) ON DELETE RESTRICT,
     item_name TEXT NOT NULL,
     occurred_at TIMESTAMPTZ NOT NULL,
-    movement_type TEXT NOT NULL CHECK (movement_type IN ('inbound', 'outbound', 'adjustment')),
+    movement_type TEXT NOT NULL CHECK (movement_type IN ('inbound', 'outbound', 'adjustment', 'vision_estimate', 'stockout')),
     quantity_delta NUMERIC(20,6) NOT NULL CHECK (quantity_delta <> 0),
     note TEXT NOT NULL,
     reference TEXT NOT NULL DEFAULT ''
@@ -214,6 +214,26 @@ CREATE TABLE IF NOT EXISTS delivery_tracking (
 
 CREATE INDEX IF NOT EXISTS delivery_tracking_warehouse_idx
     ON delivery_tracking (warehouse_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS inventory_stockout_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    warehouse_id TEXT NOT NULL REFERENCES warehouses(id) ON DELETE CASCADE,
+    inventory_item_id UUID REFERENCES inventory_items(id) ON DELETE SET NULL,
+    item_name TEXT NOT NULL,
+    requested_quantity NUMERIC(20,6) NOT NULL CHECK (requested_quantity > 0),
+    available_quantity NUMERIC(20,6) NOT NULL DEFAULT 0 CHECK (available_quantity >= 0),
+    shortfall_quantity NUMERIC(20,6) NOT NULL CHECK (shortfall_quantity > 0),
+    note TEXT NOT NULL DEFAULT '',
+    reference TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    actor_id TEXT,
+    actor_email TEXT,
+    occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS inventory_stockout_events_warehouse_occurred_idx
+    ON inventory_stockout_events (warehouse_id, occurred_at DESC);
 
 INSERT INTO warehouses (id, name)
 VALUES ('wh_wjmals', 'WMS 기본 창고')

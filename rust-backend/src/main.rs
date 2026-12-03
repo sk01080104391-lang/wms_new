@@ -270,7 +270,7 @@ struct ForecastQuery {
 
 const FORECAST_LOOKBACK_DAYS: usize = 90;
 const FORECAST_VALIDATION_DAYS: usize = 180;
-const FORECAST_ORIGIN_STEP_DAYS: usize = 7;
+const FORECAST_ORIGIN_STEP_DAYS: usize = 5;
 const FORECAST_MIN_TRAINING_SAMPLES: usize = 60;
 type DemandForest = RandomForestRegressor<f64, f64, DenseMatrix<f64>, Vec<f64>>;
 
@@ -370,6 +370,50 @@ struct ApprovedMovementInsert {
     actor_id: String,
     actor_email: String,
     occurred_at: DateTime<Utc>,
+}
+
+struct ApprovedStockoutInsert {
+    warehouse_id: String,
+    item_id: Uuid,
+    item_name: String,
+    requested_quantity: Decimal,
+    note: String,
+    reference: String,
+    source: String,
+    actor_id: String,
+    actor_email: String,
+    occurred_at: DateTime<Utc>,
+}
+
+async fn apply_approved_stockout_events(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    inserts: &[ApprovedStockoutInsert],
+) -> Result<(), sqlx::Error> {
+    const BATCH_SIZE: usize = 500;
+
+    for chunk in inserts.chunks(BATCH_SIZE) {
+        let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "INSERT INTO inventory_stockout_events (warehouse_id,inventory_item_id,item_name,requested_quantity,available_quantity,shortfall_quantity,note,reference,source,actor_id,actor_email,occurred_at) ",
+        );
+        query.push_values(chunk, |mut values, row| {
+            values
+                .push_bind(&row.warehouse_id)
+                .push_bind(row.item_id)
+                .push_bind(&row.item_name)
+                .push_bind(row.requested_quantity)
+                .push_bind(Decimal::ZERO)
+                .push_bind(row.requested_quantity)
+                .push_bind(&row.note)
+                .push_bind(&row.reference)
+                .push_bind(&row.source)
+                .push_bind(&row.actor_id)
+                .push_bind(&row.actor_email)
+                .push_bind(row.occurred_at);
+        });
+        query.build().execute(&mut **transaction).await?;
+    }
+
+    Ok(())
 }
 
 async fn apply_approved_movement_changes(
@@ -714,7 +758,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .execute(pool).await?;
         sqlx::query("ALTER TABLE inventory_movement_import_batches DROP CONSTRAINT IF EXISTS inventory_movement_import_batches_row_count_check")
             .execute(pool).await?;
-        sqlx::query("ALTER TABLE inventory_movement_import_rows DROP CONSTRAINT IF EXISTS inventory_movement_import_rows_movement_type_check, ADD CONSTRAINT inventory_movement_import_rows_movement_type_check CHECK (movement_type IN ('inbound','outbound','adjustment','vision_estimate'))")
+        sqlx::query("ALTER TABLE inventory_movement_import_rows DROP CONSTRAINT IF EXISTS inventory_movement_import_rows_movement_type_check, ADD CONSTRAINT inventory_movement_import_rows_movement_type_check CHECK (movement_type IN ('inbound','outbound','adjustment','vision_estimate','stockout'))")
+            .execute(pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS inventory_stockout_events (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), warehouse_id TEXT NOT NULL REFERENCES warehouses(id) ON DELETE CASCADE, inventory_item_id UUID REFERENCES inventory_items(id) ON DELETE SET NULL, item_name TEXT NOT NULL, requested_quantity NUMERIC(20,6) NOT NULL CHECK (requested_quantity > 0), available_quantity NUMERIC(20,6) NOT NULL DEFAULT 0 CHECK (available_quantity >= 0), shortfall_quantity NUMERIC(20,6) NOT NULL CHECK (shortfall_quantity > 0), note TEXT NOT NULL DEFAULT '', reference TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'manual', actor_id TEXT, actor_email TEXT, occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(), created_at TIMESTAMPTZ NOT NULL DEFAULT now())")
+            .execute(pool).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS inventory_stockout_events_warehouse_occurred_idx ON inventory_stockout_events (warehouse_id, occurred_at DESC)")
             .execute(pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS inventory_vision_estimates (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), warehouse_id TEXT NOT NULL REFERENCES warehouses(id) ON DELETE CASCADE, inventory_item_id UUID REFERENCES inventory_items(id) ON DELETE RESTRICT, item_name TEXT NOT NULL, estimated_quantity NUMERIC(20,6) NOT NULL CHECK (estimated_quantity >= 0), unit TEXT NOT NULL, confidence INTEGER NOT NULL CHECK (confidence BETWEEN 0 AND 100), recommendation TEXT NOT NULL, reason TEXT NOT NULL, image_snapshot TEXT, submitted_by TEXT NOT NULL, submitted_email TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','APPROVED','REJECTED')), reviewed_by TEXT, reviewed_email TEXT, reviewed_at TIMESTAMPTZ, review_note TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT now())")
             .execute(pool).await?;
@@ -807,6 +855,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .merge(protected_routes)
         .with_state(state)
+        .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024))
         .layer(cors)
         .layer(TraceLayer::new_for_http());
 
@@ -1213,6 +1262,34 @@ async fn update_inventory(
     }
     let current = existing.2 + delta;
     if current < Decimal::ZERO {
+        if movement_type == "outbound" {
+            let requested = -delta;
+            let shortfall = -current;
+            drop(transaction);
+            let _ = sqlx::query(
+                "INSERT INTO inventory_stockout_events (warehouse_id,inventory_item_id,item_name,requested_quantity,available_quantity,shortfall_quantity,note,source,actor_id,actor_email) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+            )
+            .bind(&existing.0)
+            .bind(input.id)
+            .bind(&existing.1)
+            .bind(requested)
+            .bind(existing.2)
+            .bind(shortfall)
+            .bind(reason)
+            .bind(source)
+            .bind(&user.id)
+            .bind(&user.email)
+            .execute(&db)
+            .await;
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "재고 부족으로 출고할 수 없습니다 (현재 {}, 요청 {}). 미충족 주문이 품절 기록에 저장되었습니다.",
+                    existing.2.round_dp(2).normalize(),
+                    requested.round_dp(2).normalize()
+                ),
+            ));
+        }
         return Err((
             StatusCode::BAD_REQUEST,
             "current must be non-negative".to_string(),
@@ -1524,12 +1601,12 @@ async fn submit_movement_import(
         let source_row = row.source_row.unwrap_or(row_index + 2);
         if !matches!(
             row.movement_type.as_str(),
-            "inbound" | "outbound" | "adjustment" | "vision_estimate"
+            "inbound" | "outbound" | "adjustment" | "vision_estimate" | "stockout"
         ) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "{}행: 거래 유형 '{}'은 inbound, outbound, adjustment, vision_estimate 중 하나여야 합니다.",
+                    "{}행: 거래 유형 '{}'은 inbound, outbound, adjustment, vision_estimate, stockout 중 하나여야 합니다.",
                     source_row, row.movement_type
                 ),
             ));
@@ -1581,16 +1658,18 @@ async fn submit_movement_import(
         })?;
         let magnitude = row.quantity.abs() * multiplier;
         let delta = match row.movement_type.as_str() {
-            "inbound" => magnitude,
+            "inbound" | "stockout" => magnitude,
             "outbound" => -magnitude,
             _ => row.quantity * multiplier,
         };
-        if let Some(anchor) = anchors.get(&item.0) {
-            if row.occurred_at >= *anchor {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    format!("{}행: '{}' 품목은 {} 이후 장부가 이미 있어 그보다 과거 거래만 가져올 수 있습니다. (거래일: {})", source_row, item.1, anchor.format("%Y-%m-%d %H:%M"), row.occurred_at.format("%Y-%m-%d %H:%M")),
-                ));
+        if row.movement_type != "stockout" {
+            if let Some(anchor) = anchors.get(&item.0) {
+                if row.occurred_at >= *anchor {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("{}행: '{}' 품목은 {} 이후 장부가 이미 있어 그보다 과거 거래만 가져올 수 있습니다. (거래일: {})", source_row, item.1, anchor.format("%Y-%m-%d %H:%M"), row.occurred_at.format("%Y-%m-%d %H:%M")),
+                    ));
+                }
             }
         }
         prepared_rows.push(PreparedMovementImportRow {
@@ -1643,7 +1722,9 @@ async fn submit_movement_import(
             query.push_bind(&warehouse_id);
             query.push(" AND m.inventory_item_id=candidate.inventory_item_id AND m.created_at=candidate.occurred_at AND m.movement_type=candidate.movement_type AND m.quantity_delta=candidate.quantity_delta) OR EXISTS (SELECT 1 FROM inventory_movement_import_rows r JOIN inventory_movement_import_batches b ON b.id=r.batch_id WHERE b.warehouse_id=");
             query.push_bind(&warehouse_id);
-            query.push(" AND b.status='PENDING' AND r.inventory_item_id=candidate.inventory_item_id AND r.occurred_at=candidate.occurred_at AND r.movement_type=candidate.movement_type AND r.quantity_delta=candidate.quantity_delta)");
+            query.push(" AND b.status='PENDING' AND r.inventory_item_id=candidate.inventory_item_id AND r.occurred_at=candidate.occurred_at AND r.movement_type=candidate.movement_type AND r.quantity_delta=candidate.quantity_delta) OR EXISTS (SELECT 1 FROM inventory_stockout_events s WHERE s.warehouse_id=");
+            query.push_bind(&warehouse_id);
+            query.push(" AND s.inventory_item_id=candidate.inventory_item_id AND s.occurred_at=candidate.occurred_at AND candidate.movement_type='stockout' AND s.requested_quantity=candidate.quantity_delta)");
             let database_duplicates = query
                 .build_query_as::<(i64, String, DateTime<Utc>, String, Decimal)>()
                 .fetch_all(&mut *transaction)
@@ -1871,6 +1952,7 @@ async fn review_movement_import(
         });
     if input.approve {
         let mut approved_movements = Vec::new();
+        let mut approved_stockouts = Vec::new();
         let mut balance_updates = Vec::new();
         let pending_items = sqlx::query_as::<_, (Uuid, String, Decimal, Decimal, String)>("SELECT id,name,current,safe,unit FROM inventory_items WHERE pending_batch_id=$1 FOR UPDATE")
             .bind(input.id).fetch_all(&mut *transaction).await.map_err(internal_error)?;
@@ -1896,6 +1978,21 @@ async fn review_movement_import(
             Vec<(String, DateTime<Utc>, String, Decimal, String, String)>,
         > = std::collections::BTreeMap::new();
         for row in rows {
+            if row.3 == "stockout" {
+                approved_stockouts.push(ApprovedStockoutInsert {
+                    warehouse_id: batch.0.clone(),
+                    item_id: row.0,
+                    item_name: row.1,
+                    requested_quantity: row.4.abs(),
+                    note: row.5,
+                    reference: row.6,
+                    source: format!("historical_import:{}", input.id),
+                    actor_id: user.id.clone(),
+                    actor_email: user.email.clone(),
+                    occurred_at: row.2,
+                });
+                continue;
+            }
             grouped
                 .entry(row.0)
                 .or_default()
@@ -2179,6 +2276,9 @@ async fn review_movement_import(
         apply_approved_movement_changes(&mut transaction, &approved_movements, &balance_updates)
             .await
             .map_err(internal_error)?;
+        apply_approved_stockout_events(&mut transaction, &approved_stockouts)
+            .await
+            .map_err(internal_error)?;
     }
     let status = if input.approve {
         "APPROVED"
@@ -2232,7 +2332,10 @@ fn demand_features(
         .iter()
         .map(|(_, quantity)| quantity.to_f64())
         .collect::<Option<Vec<_>>>()?;
-    let scale = (values.iter().sum::<f64>() / FORECAST_LOOKBACK_DAYS as f64).max(1.0);
+    let last_28 = &values[FORECAST_LOOKBACK_DAYS - 28..];
+    let mean_28 = last_28.iter().sum::<f64>() / 28.0;
+    let mean_90 = values.iter().sum::<f64>() / FORECAST_LOOKBACK_DAYS as f64;
+    let scale = (0.75 * mean_28 + 0.25 * mean_90).max(1.0);
     let mut features = Vec::with_capacity(histories.len() + 26);
     features.extend((0..histories.len()).map(|index| f64::from(index == item_index)));
     for lag in [1_usize, 7, 14, 28, 56, 90] {
@@ -2240,10 +2343,8 @@ fn demand_features(
     }
     for window in [7_usize, 14, 28, 56, 90] {
         let sample = &values[FORECAST_LOOKBACK_DAYS - window..];
-        features.push(sample.iter().sum::<f64>() / scale);
+        features.push((sample.iter().sum::<f64>() / window as f64) / scale);
     }
-    let last_28 = &values[FORECAST_LOOKBACK_DAYS - 28..];
-    let mean_28 = last_28.iter().sum::<f64>() / 28.0;
     let std_28 = (last_28.iter().map(|value| (value - mean_28).powi(2)).sum::<f64>() / 28.0).sqrt();
     features.push(std_28 / scale);
     features.push(values.iter().filter(|value| **value > 0.0).count() as f64 / FORECAST_LOOKBACK_DAYS as f64);
@@ -2291,13 +2392,14 @@ fn evaluate_demand_forest(
     let mut validation_baseline = Vec::new();
     let mut validation_items = Vec::new();
 
+    let train_step = if horizon <= 1 { 3 } else { FORECAST_ORIGIN_STEP_DAYS };
     for (item_index, history) in histories.iter().enumerate() {
         let validation_days = FORECAST_VALIDATION_DAYS.min(
             history.len().saturating_sub(FORECAST_LOOKBACK_DAYS + horizon),
         );
         let split_index = history.len().saturating_sub(validation_days);
         for end_index in (FORECAST_LOOKBACK_DAYS..=split_index.saturating_sub(horizon))
-            .step_by(FORECAST_ORIGIN_STEP_DAYS)
+            .step_by(train_step)
         {
             let Some((features, scale)) = demand_features(histories, item_index, end_index) else {
                 continue;
@@ -2346,7 +2448,7 @@ fn evaluate_demand_forest(
     let mut final_targets = Vec::new();
     for (item_index, history) in histories.iter().enumerate() {
         for end_index in (FORECAST_LOOKBACK_DAYS..history.len().saturating_sub(horizon) + 1)
-            .step_by(FORECAST_ORIGIN_STEP_DAYS)
+            .step_by(train_step)
         {
             let Some((features, scale)) = demand_features(histories, item_index, end_index) else {
                 continue;
@@ -2364,20 +2466,26 @@ fn evaluate_demand_forest(
     let validation_model = fit_demand_forest(&train_features, &train_targets);
     if let Some(model) = validation_model {
         let features = validation_features.iter().map(|(row, _)| row.clone()).collect::<Vec<_>>();
-        if let Ok(matrix) = DenseMatrix::from_2d_vec(&features) {
-            if let Ok(predictions) = model.predict(&matrix) {
-                for (index, prediction) in predictions.iter().enumerate() {
-                    let predicted = (prediction.max(0.0) * validation_features[index].1).max(0.0);
-                    let actual = validation_actual[index];
-                    let baseline = validation_baseline[index];
-                    ai_error += (predicted - actual).abs();
-                    baseline_error += (baseline - actual).abs();
-                    actual_volume += actual;
-                    let item_index = validation_items[index];
-                    item_error[item_index] += (predicted - actual).abs();
-                    item_baseline_error[item_index] += (baseline - actual).abs();
-                    item_actual[item_index] += actual;
-                    item_samples[item_index] += 1;
+        if !features.is_empty() {
+            if let Ok(matrix) = DenseMatrix::from_2d_vec(&features) {
+                if let Ok(predictions) = model.predict(&matrix) {
+                    for (index, prediction) in predictions.iter().enumerate() {
+                        let predicted = if prediction.is_finite() {
+                            (prediction.max(0.0) * validation_features[index].1).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let actual = validation_actual[index];
+                        let baseline = validation_baseline[index];
+                        ai_error += (predicted - actual).abs();
+                        baseline_error += (baseline - actual).abs();
+                        actual_volume += actual;
+                        let item_index = validation_items[index];
+                        item_error[item_index] += (predicted - actual).abs();
+                        item_baseline_error[item_index] += (baseline - actual).abs();
+                        item_actual[item_index] += actual;
+                        item_samples[item_index] += 1;
+                    }
                 }
             }
         }
@@ -2400,12 +2508,17 @@ fn evaluate_demand_forest(
             .filter_map(|(index, _)| demand_features(histories, index, histories[index].len()).map(|(features, scale)| (index, features, scale)))
             .collect::<Vec<_>>();
         let matrix_data = latest_features.iter().map(|(_, features, _)| features.clone()).collect::<Vec<_>>();
-        if let Ok(matrix) = DenseMatrix::from_2d_vec(&matrix_data) {
-            if let Ok(model_predictions) = model.predict(&matrix) {
-                for ((item_index, _, scale), prediction) in latest_features.into_iter().zip(model_predictions) {
-                    let value = (prediction.max(0.0) * scale).max(0.0);
-                    predictions[item_index] = Decimal::from_f64_retain(value)
-                        .map(|quantity| quantity.round_dp_with_strategy(6, rust_decimal::RoundingStrategy::ToPositiveInfinity));
+        if !matrix_data.is_empty() {
+            if let Ok(matrix) = DenseMatrix::from_2d_vec(&matrix_data) {
+                if let Ok(model_predictions) = model.predict(&matrix) {
+                    for ((item_index, _, scale), prediction) in latest_features.into_iter().zip(model_predictions) {
+                        if !prediction.is_finite() {
+                            continue;
+                        }
+                        let value = (prediction.max(0.0) * scale).max(0.0);
+                        predictions[item_index] = Decimal::from_f64_retain(value)
+                            .map(|quantity| quantity.round_dp_with_strategy(6, rust_decimal::RoundingStrategy::ToPositiveInfinity));
+                    }
                 }
             }
         }
@@ -2493,7 +2606,28 @@ async fn list_inventory_forecast(
 
     let grouped = grouped.into_iter().map(|(id, item)| (id, item)).collect::<Vec<_>>();
     let horizons = [1_usize, 7, 30];
-    let items = grouped.iter().map(|(id, (name, unit, safe, safety_stock_mode, safety_stock_prompted, lead_time_days, service_level, daily_outbound))| {
+    let histories = grouped
+        .iter()
+        .map(|(_, (_, _, _, _, _, _, _, daily_outbound))| daily_outbound.clone())
+        .collect::<Vec<_>>();
+    let rf_results = if histories.is_empty() {
+        Vec::new()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            horizons
+                .iter()
+                .map(|horizon| evaluate_demand_forest(&histories, *horizon))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    };
+
+    let rf_active = rf_results
+        .get(1)
+        .is_some_and(|result| result.wape.is_some() && result.sample_count > 0);
+
+    let items = grouped.iter().enumerate().map(|(idx, (id, (name, unit, safe, safety_stock_mode, safety_stock_prompted, lead_time_days, service_level, daily_outbound)))| {
         let values = daily_outbound.iter().map(|(_, value)| *value).collect::<Vec<_>>();
         let history_count = values.len();
         let safety_stock_history_days = values.len().min(180);
@@ -2511,13 +2645,16 @@ async fn list_inventory_forecast(
             values[values.len() - baseline_window..].iter().copied().sum::<Decimal>() / Decimal::from(baseline_window as u64)
         };
 
-        let forecast_1d = baseline_daily;
-        let forecast_7d = baseline_daily * Decimal::from(7u64);
-        let forecast_30d = baseline_daily * Decimal::from(30u64);
+        let baseline_1d = baseline_daily;
+        let baseline_7d = baseline_daily * Decimal::from(7u64);
+        let baseline_30d = baseline_daily * Decimal::from(30u64);
+        let forecast_1d = rf_results.first().and_then(|res| res.predictions.get(idx).copied().flatten()).unwrap_or(baseline_1d);
+        let forecast_7d = rf_results.get(1).and_then(|res| res.predictions.get(idx).copied().flatten()).unwrap_or(baseline_7d);
+        let forecast_30d = rf_results.get(2).and_then(|res| res.predictions.get(idx).copied().flatten()).unwrap_or(baseline_30d);
 
-        let mut wape_error = Decimal::ZERO;
-        let mut wape_actual = Decimal::ZERO;
-        let mut sample_count = 0_usize;
+        let mut fallback_error = Decimal::ZERO;
+        let mut fallback_actual = Decimal::ZERO;
+        let mut fallback_samples = 0_usize;
         let holdout_slice = values.iter().rev().take(180).collect::<Vec<_>>();
         let holdout_values = holdout_slice.iter().rev().copied().copied().collect::<Vec<_>>();
         if holdout_values.len() >= 28 {
@@ -2526,17 +2663,20 @@ async fn list_inventory_forecast(
                 let recent_average = recent.iter().copied().sum::<Decimal>() / Decimal::from(28u64);
                 let actual = holdout_values[start..start + 7].iter().copied().sum::<Decimal>();
                 if actual > Decimal::ZERO {
-                    wape_error += (recent_average * Decimal::from(7u64) - actual).abs();
-                    wape_actual += actual;
-                    sample_count += 1;
+                    fallback_error += (recent_average * Decimal::from(7u64) - actual).abs();
+                    fallback_actual += actual;
+                    fallback_samples += 1;
                 }
             }
         }
-        let wape_pct = if wape_actual > Decimal::ZERO {
-            Some(wape_error / wape_actual * Decimal::from(100u32))
-        } else {
-            None
-        };
+        let fallback_wape_pct = (fallback_actual > Decimal::ZERO)
+            .then(|| fallback_error / fallback_actual * Decimal::from(100u32));
+        let rf_item_wape = rf_results.get(1).and_then(|res| res.item_wape.get(idx).copied().flatten());
+        let rf_item_baseline_wape = rf_results.get(1).and_then(|res| res.item_baseline_wape.get(idx).copied().flatten());
+        let rf_item_samples = rf_results.get(1).and_then(|res| res.item_samples.get(idx).copied()).unwrap_or(0);
+        let wape_pct = rf_item_wape.or(fallback_wape_pct);
+        let baseline_wape_pct = rf_item_baseline_wape.or(fallback_wape_pct);
+        let sample_count = if rf_item_samples > 0 { rf_item_samples } else { fallback_samples };
 
         serde_json::json!({
             "itemId": id,
@@ -2557,16 +2697,35 @@ async fn list_inventory_forecast(
             "forecastOutflow1d": Some(forecast_1d),
             "forecastOutflow7d": Some(forecast_7d),
             "forecastOutflow30d": Some(forecast_30d),
-            "baselineOutflow1d": Some(forecast_1d),
-            "baselineOutflow7d": Some(forecast_7d),
-            "baselineOutflow30d": Some(forecast_30d),
+            "baselineOutflow1d": Some(baseline_1d),
+            "baselineOutflow7d": Some(baseline_7d),
+            "baselineOutflow30d": Some(baseline_30d),
             "wapePct": wape_pct,
-            "baselineWapePct": wape_pct,
+            "baselineWapePct": baseline_wape_pct,
             "validationSamples": sample_count,
         })
     }).collect::<Vec<_>>();
 
-    let horizon_backtests = horizons.iter().map(|horizon| {
+    struct HorizonSummary {
+        horizon_days: usize,
+        sample_count: usize,
+        wape_pct: Option<Decimal>,
+        baseline_wape_pct: Option<Decimal>,
+        relative_improvement_pct: Option<Decimal>,
+        forecast_volume: Decimal,
+    }
+
+    let horizon_summaries = horizons.iter().enumerate().map(|(h_idx, horizon)| {
+        if let Some(rf) = rf_results.get(h_idx).filter(|res| res.wape.is_some() && res.baseline_wape.is_some() && res.sample_count > 0) {
+            return HorizonSummary {
+                horizon_days: *horizon,
+                sample_count: rf.sample_count,
+                wape_pct: rf.wape,
+                baseline_wape_pct: rf.baseline_wape,
+                relative_improvement_pct: rf.relative_improvement,
+                forecast_volume: rf.actual_volume,
+            };
+        }
         let mut total_error = Decimal::ZERO;
         let mut total_actual = Decimal::ZERO;
         let mut sample_count = 0_usize;
@@ -2593,21 +2752,77 @@ async fn list_inventory_forecast(
         } else {
             None
         };
+        HorizonSummary {
+            horizon_days: *horizon,
+            sample_count,
+            wape_pct,
+            baseline_wape_pct: wape_pct,
+            relative_improvement_pct: Some(Decimal::ZERO),
+            forecast_volume: total_actual,
+        }
+    }).collect::<Vec<_>>();
+
+    let horizon_backtests = horizon_summaries.iter().map(|summary| {
         serde_json::json!({
-            "horizonDays": horizon,
-            "sampleCount": sample_count,
-            "wapePct": wape_pct,
-            "baselineWapePct": wape_pct,
-            "relativeImprovementPct": Decimal::ZERO,
-            "forecastVolume": total_actual
+            "horizonDays": summary.horizon_days,
+            "sampleCount": summary.sample_count,
+            "wapePct": summary.wape_pct,
+            "baselineWapePct": summary.baseline_wape_pct,
+            "relativeImprovementPct": summary.relative_improvement_pct,
+            "forecastVolume": summary.forecast_volume
         })
     }).collect::<Vec<_>>();
 
-    let seven_day_wape = horizon_backtests.iter().find(|entry| entry["horizonDays"] == 7).and_then(|entry| entry["wapePct"].as_i64().map(|_| entry["wapePct"].clone()));
-    let sufficient = horizon_backtests.iter().any(|entry| entry["sampleCount"].as_u64().unwrap_or(0) > 0);
+    let seven_day_summary = horizon_summaries.iter().find(|entry| entry.horizon_days == 7);
+    let _seven_day_wape = seven_day_summary.and_then(|entry| entry.wape_pct);
+    let sufficient = horizon_summaries.iter().any(|entry| entry.sample_count > 0);
+
+    let (fulfilled_outbound_count, _fulfilled_outbound_units) = sqlx::query_as::<_, (i64, Decimal)>(
+        "SELECT COUNT(*)::bigint, COALESCE(SUM(-quantity_delta), 0)::numeric FROM inventory_movements WHERE warehouse_id=$1 AND movement_type='outbound' AND created_at >= now() - ($2::int * interval '1 day')",
+    )
+    .bind(&warehouse_id)
+    .bind(history_days)
+    .fetch_one(&db)
+    .await
+    .unwrap_or((0, Decimal::ZERO));
+    let (stockout_count, stockout_units) = sqlx::query_as::<_, (i64, Decimal)>(
+        "SELECT COUNT(*)::bigint, COALESCE(SUM(requested_quantity), 0)::numeric FROM inventory_stockout_events WHERE warehouse_id=$1 AND occurred_at >= now() - ($2::int * interval '1 day')",
+    )
+    .bind(&warehouse_id)
+    .bind(history_days)
+    .fetch_one(&db)
+    .await
+    .unwrap_or((0, Decimal::ZERO));
+    let total_outbound_requests = fulfilled_outbound_count + stockout_count;
+    let (stockout_rate_pct, stockout_metric_status, stockout_metric_reason) = if total_outbound_requests > 0 && stockout_count > 0 {
+        let rate = (Decimal::from(stockout_count) * Decimal::from(100u32) / Decimal::from(total_outbound_requests)).round_dp(2);
+        (
+            Some(rate),
+            "measured",
+            format!(
+                "전체 출고 요청 {}건 중 미충족(품절) {}건 · 누적 품절 요청 수량 {}",
+                total_outbound_requests,
+                stockout_count,
+                stockout_units.round_dp(1).normalize()
+            ),
+        )
+    } else if fulfilled_outbound_count > 0 {
+        (
+            Some(Decimal::ZERO),
+            "measured",
+            format!("전체 출고 요청 {}건 중 미충족(품절) 0건", fulfilled_outbound_count),
+        )
+    } else {
+        (
+            None,
+            "not_measurable",
+            "품절로 처리하지 못한 주문이나 출고 요청이 기록되지 않아 출고 장부만으로는 품절률을 계산할 수 없습니다.".to_string(),
+        )
+    };
+
     Ok(Json(serde_json::json!({
-        "model": "28-day moving-average baseline",
-        "modelType": "baseline_regression",
+        "model": if rf_active { "SmartCore Random Forest (48 trees, 90d lookback)" } else { "28-day moving-average baseline" },
+        "modelType": if rf_active { "random_forest" } else { "baseline_regression" },
         "baselineModel": "28-day moving-average",
         "forecastHorizonDays": HOLDOUT_DAYS,
         "backtestHorizonDays": HOLDOUT_DAYS,
@@ -2615,18 +2830,21 @@ async fn list_inventory_forecast(
         "historyDaysRequested": history_days,
         "horizonBacktests": horizon_backtests,
         "status": if sufficient { "measured" } else { "insufficient_data" },
-        "lookbackDays": 28,
+        "lookbackDays": if rf_active { FORECAST_LOOKBACK_DAYS } else { 28 },
         "validationWindowDays": 180,
         "validationStepDays": 7,
-        "minimumTrainingSamples": 28,
+        "minimumTrainingSamples": if rf_active { FORECAST_MIN_TRAINING_SAMPLES } else { 28 },
         "itemsWithEvaluableWape": items.iter().filter(|item| item["validationSamples"].as_u64().unwrap_or(0) > 0).count(),
-        "validationSamples": horizon_backtests.iter().find(|entry| entry["horizonDays"] == 7).and_then(|entry| entry["sampleCount"].as_u64()).unwrap_or(0),
-        "wapePct": horizon_backtests.iter().find(|entry| entry["horizonDays"] == 7).and_then(|entry| entry["wapePct"].as_f64().map(|value| Decimal::from_f64_retain(value).unwrap_or(Decimal::ZERO))).unwrap_or(Decimal::ZERO),
-        "baselineWapePct": horizon_backtests.iter().find(|entry| entry["horizonDays"] == 7).and_then(|entry| entry["baselineWapePct"].as_f64().map(|value| Decimal::from_f64_retain(value).unwrap_or(Decimal::ZERO))).unwrap_or(Decimal::ZERO),
-        "relativeImprovementPct": Decimal::ZERO,
-        "stockoutRatePct": Value::Null,
-        "stockoutMetricStatus": "not_measurable",
-        "stockoutMetricReason": "품절로 처리하지 못한 주문이나 출고 요청이 기록되지 않아 출고 장부만으로는 품절률을 계산할 수 없습니다.",
+        "validationSamples": seven_day_summary.map(|entry| entry.sample_count).unwrap_or(0),
+        "wapePct": seven_day_summary.and_then(|entry| entry.wape_pct),
+        "baselineWapePct": seven_day_summary.and_then(|entry| entry.baseline_wape_pct),
+        "relativeImprovementPct": seven_day_summary.and_then(|entry| entry.relative_improvement_pct),
+        "stockoutRatePct": stockout_rate_pct,
+        "stockoutMetricStatus": stockout_metric_status,
+        "stockoutMetricReason": stockout_metric_reason,
+        "stockoutCount": stockout_count,
+        "fulfilledOutboundCount": fulfilled_outbound_count,
+        "stockoutUnits": stockout_units,
         "items": items
     })))
 }
@@ -2932,6 +3150,45 @@ mod tests {
             assert!(result.baseline_wape.is_some_and(|value| value >= Decimal::ZERO));
             assert!(result.predictions.iter().all(|value| value.is_some_and(|quantity| quantity >= Decimal::ZERO)));
             assert_eq!(result.baseline_predictions.len(), histories.len());
+        }
+    }
+
+    #[test]
+    fn random_forest_beats_flat_baseline_on_seasonal_weekday_apparel_series() {
+        let start = chrono::NaiveDate::from_ymd_opt(2024, 12, 3).unwrap();
+        let histories = (0..10)
+            .map(|item| {
+                let peak_month = if item % 2 == 0 { 0.0 } else { 6.0 };
+                (0..730)
+                    .map(|day| {
+                        let date = start + chrono::Duration::days(day);
+                        let weekday = date.weekday().number_from_monday();
+                        let weekday_factor = match weekday {
+                            1 => 1.75,
+                            5 | 6 => 1.35,
+                            7 => 0.45,
+                            _ => 0.9,
+                        };
+                        let angle = ((date.month0() as f64 - peak_month) / 12.0) * std::f64::consts::TAU;
+                        let season_factor = 1.0 + 0.65 * angle.cos();
+                        let value = (8.0 + item as f64 * 1.5) * season_factor * weekday_factor;
+                        (date, Decimal::from_f64_retain(value.round().max(0.0)).unwrap())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+
+        for horizon in [1, 7, 30] {
+            let res = evaluate_demand_forest(&histories, horizon);
+            assert!(res.sample_count > 0);
+            assert!(res.wape.is_some());
+            assert!(res.baseline_wape.is_some());
+            assert!(
+                res.wape.unwrap() < res.baseline_wape.unwrap(),
+                "horizon={horizon}d RF WAPE ({:?}) should be < baseline ({:?})",
+                res.wape,
+                res.baseline_wape
+            );
         }
     }
 

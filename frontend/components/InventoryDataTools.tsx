@@ -18,7 +18,7 @@ type SheetRow = Record<string, ExcelJS.CellValue>;
 const rustApi = '/api/inventory';
 const SYSTEM_OPERATOR = '시스템';
 const MAX_TRANSACTION_ROWS = 50000;
-const MOVEMENT_LABELS: Record<string, string> = { initial: '기초재고', inbound: '입고', outbound: '출고', adjustment: '조정', vision_estimate: '비전추정' };
+const MOVEMENT_LABELS: Record<string, string> = { initial: '기초재고', inbound: '입고', outbound: '출고', adjustment: '조정', vision_estimate: '비전추정', stockout: '품절(미충족)' };
 const SOURCE_OPTIONS: Array<[string, string]> = [
   ['', '전체 출처'], ['barcode', '바코드 화면'], ['manual', '직접 입력'], ['historical_import', '과거 거래 가져오기'],
   ['groq_vision_approved', '비전 추정 승인'], ['archive', '품목 삭제'], ['safety_stock', '안전재고'],
@@ -27,6 +27,7 @@ const TYPE_ALIASES: Record<string, string> = {
   입고: 'inbound', 출고: 'outbound', 조정: 'adjustment', 실사: 'adjustment', 재고조정: 'adjustment',
   기초재고: 'initial', 기초: 'initial', 초기재고: 'initial', 초기: 'initial',
   비전추정: 'vision_estimate', 비전: 'vision_estimate',
+  품절: 'stockout', 품절미충족: 'stockout', 미충족: 'stockout', 품절주문: 'stockout', 결품: 'stockout', stockout: 'stockout',
 };
 
 const normalizeKey = (value: unknown) => String(value ?? '').normalize('NFKC').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().replace(/^'+/, '').toLocaleLowerCase().replace(/[\s_\-./()[\]]+/g, '');
@@ -215,7 +216,7 @@ export default function InventoryDataTools({ warehouseId = 'wh_wjmals', role = '
     styleHeader(sheet.getRow(1));
     for (let rowNumber = 2; rowNumber <= MAX_TRANSACTION_ROWS + 1; rowNumber += 1) {
       sheet.getCell(`A${rowNumber}`).numFmt = 'yyyy-mm-dd hh:mm';
-      sheet.getCell(`D${rowNumber}`).dataValidation = { type: 'list', allowBlank: true, formulae: ['"기초재고,입고,출고,조정,비전추정"'], showErrorMessage: true, errorTitle: '유형 오류', error: '목록에서 선택하세요.' };
+      sheet.getCell(`D${rowNumber}`).dataValidation = { type: 'list', allowBlank: true, formulae: ['"기초재고,입고,출고,조정,비전추정,품절"'], showErrorMessage: true, errorTitle: '유형 오류', error: '목록에서 선택하세요.' };
       sheet.getCell(`E${rowNumber}`).numFmt = '#,##0.##';
     }
 
@@ -236,7 +237,7 @@ export default function InventoryDataTools({ warehouseId = 'wh_wjmals', role = '
       ['거래 행 수', '거래 데이터는 1~50,000행까지 입력할 수 있습니다.'],
       ['거래일시', '2026-01-15 또는 2026-01-15 09:00 형식. 오늘 이후 날짜는 불가.'],
       ['품목명', '[품목목록]의 이름과 같게 입력합니다. 신규 품목은 자동 등록되며 기초재고가 없으면 0부터 계산합니다.'],
-      ['유형', '기초재고 / 입고 / 출고 / 조정 / 비전추정 중 선택. 입고·출고는 양수로 입력, 조정·비전추정은 증가(+)/감소(-) 부호를 그대로 입력합니다.'],
+      ['유형', '기초재고 / 입고 / 출고 / 조정 / 비전추정 / 품절 중 선택. 입고·출고·품절은 양수로 입력, 조정·비전추정은 증가(+)/감소(-) 부호를 그대로 입력합니다.'],
       ['수량', '0은 입력하지 마세요(자동 제외). 소수는 둘째 자리까지 권장합니다.'],
       ['단위', '비우면 품목의 기본 단위(ea)로 처리합니다. 박스/파렛트 단위를 쓰면 등록된 환산값으로 ea로 계산됩니다.'],
       ['사유', '필수. 예: 정기 입고, 주문 출고, 실사 보정.'],
@@ -418,14 +419,14 @@ export default function InventoryDataTools({ warehouseId = 'wh_wjmals', role = '
       let visionRows = 0;
       for (const entry of entries) {
         if (entry.movementType === 'initial') continue;
-        if (!['inbound', 'outbound', 'adjustment', 'vision_estimate'].includes(entry.movementType)) {
-          throw new Error(`${rowNumbers[entry.index]}행: 유형은 기초재고, 입고, 출고, 조정, 비전추정 중 하나여야 합니다.`);
+        if (!['inbound', 'outbound', 'adjustment', 'vision_estimate', 'stockout'].includes(entry.movementType)) {
+          throw new Error(`${rowNumbers[entry.index]}행: 유형은 기초재고, 입고, 출고, 조정, 비전추정, 품절 중 하나여야 합니다.`);
         }
         if (entry.quantity === 0) {
           skippedZeroRows += 1;
           continue;
         }
-        if (entry.movementType === 'inbound' || entry.movementType === 'outbound') {
+        if (entry.movementType === 'inbound' || entry.movementType === 'outbound' || entry.movementType === 'stockout') {
           entry.quantity = Math.abs(entry.quantity);
         }
         const existing = findExistingItem(entry);
@@ -461,7 +462,11 @@ export default function InventoryDataTools({ warehouseId = 'wh_wjmals', role = '
         if (seed) {
           if (normalizeKey(quantityUnit) !== normalizeKey(seed.unit)) throw new Error(`${rowNumbers[entry.index]}행: '${seed.name}'의 단위 '${quantityUnit}'를 '${seed.unit}'로 환산할 수 없습니다. 품목목록의 환산 수량을 확인하세요.`);
           quantityUnit = seed.unit;
-          const delta = entry.movementType === 'outbound' ? -Math.abs(entry.quantity) : entry.quantity;
+          const delta = entry.movementType === 'outbound'
+            ? -Math.abs(entry.quantity)
+            : entry.movementType === 'stockout'
+              ? 0
+              : entry.quantity;
           seed.current += delta;
           if (seed.current < 0) throw new Error(`${rowNumbers[entry.index]}행: '${seed.name}'의 기초재고와 거래 이력을 계산하면 현재 재고가 음수가 됩니다.`);
         }
@@ -718,7 +723,7 @@ export default function InventoryDataTools({ warehouseId = 'wh_wjmals', role = '
               </ul>
             </div>
           )}
-          <p className="text-xs leading-relaxed text-textMuted">엑셀 양식(거래입력 시트)에 입고·출고·조정·비전추정 거래를 적어 올리면 승인 대기로 등록되고, 신규 품목은 유형을 &quot;기초재고&quot;로 한 줄 추가합니다. 신규 품목과 거래 모두 창고 관리자 승인 후에 재고에 반영됩니다.</p>
+          <p className="text-xs leading-relaxed text-textMuted">엑셀 양식(거래입력 시트)에 입고·출고·조정·비전추정·품절 거래를 적어 올리면 승인 대기로 등록되고, 신규 품목은 유형을 &quot;기초재고&quot;로 한 줄 추가합니다. 신규 품목과 거래 모두 창고 관리자 승인 후에 재고에 반영됩니다.</p>
           {notice && <p role="status" className="flex items-start justify-between gap-2 rounded-md bg-blue-50 dark:bg-blue-950/30 px-3 py-2 text-xs text-primary break-words"><span className="min-w-0">{notice}</span><button onClick={() => setNotice('')} title="닫기" className="shrink-0 opacity-60 hover:opacity-100"><X size={13} /></button></p>}
           {bulkFailures.length > 0 && <div role="alert" className="rounded-md border border-red-300 bg-red-50 p-3 text-xs text-red-800 dark:border-red-800 dark:bg-red-950/30 dark:text-red-200"><p className="font-bold">자동 계산 실패 {bulkFailures.length}개</p><ul className="mt-2 space-y-1">{bulkFailures.map((failure, index) => <li key={`${failure.name}-${index}`} className="break-words">{failure.name}: {failure.error}</li>)}</ul></div>}
           <div className="space-y-2 border-t border-gray-100 dark:border-gray-800 pt-3">
@@ -737,12 +742,13 @@ export default function InventoryDataTools({ warehouseId = 'wh_wjmals', role = '
                     {previewLoading || !preview ? <p className="text-textMuted">불러오는 중...</p> : (() => {
                       const dates = preview.rows.map((row) => new Date(row.occurredAt).getTime());
                       const range = dates.length ? `${new Date(Math.min(...dates)).toLocaleDateString('ko-KR')} ~ ${new Date(Math.max(...dates)).toLocaleDateString('ko-KR')}` : '-';
-                      const perItem = new Map<string, { inbound: number; outbound: number; adjust: number; count: number }>();
+                      const perItem = new Map<string, { inbound: number; outbound: number; adjust: number; stockout: number; count: number }>();
                       preview.rows.forEach((row) => {
-                        const entry = perItem.get(row.itemName) || { inbound: 0, outbound: 0, adjust: 0, count: 0 };
+                        const entry = perItem.get(row.itemName) || { inbound: 0, outbound: 0, adjust: 0, stockout: 0, count: 0 };
                         entry.count += 1;
                         if (row.movementType === 'inbound') entry.inbound += row.quantityDelta;
                         else if (row.movementType === 'outbound') entry.outbound += -row.quantityDelta;
+                        else if (row.movementType === 'stockout') entry.stockout += Math.abs(row.quantityDelta);
                         else entry.adjust += row.quantityDelta;
                         perItem.set(row.itemName, entry);
                       });
@@ -751,8 +757,8 @@ export default function InventoryDataTools({ warehouseId = 'wh_wjmals', role = '
                           <p className="text-textMuted">거래 {preview.rows.length.toLocaleString()}건 · 기간 {range} · 신규 품목 {preview.newItems.length}개</p>
                           {preview.newItems.length > 0 && <p className="break-words"><strong>신규 품목:</strong> {preview.newItems.map((item) => `${item.name}(현재 ${formatQty(item.current)} ${item.unit})`).join(', ')}</p>}
                           <div className="max-h-40 overflow-auto">
-                            <table className="w-full text-left"><thead className="sticky top-0 bg-gray-50 dark:bg-gray-900 text-textMuted"><tr><th className="p-1">품목</th><th className="p-1">건수</th><th className="p-1">입고 합계</th><th className="p-1">출고 합계</th><th className="p-1">조정 합계</th></tr></thead>
-                              <tbody>{Array.from(perItem.entries()).map(([name, entry]) => <tr key={name} className="border-t border-gray-100 dark:border-gray-800"><td className="p-1">{name}</td><td className="p-1">{entry.count}</td><td className="p-1 font-mono">{formatQty(entry.inbound)}</td><td className="p-1 font-mono">{formatQty(entry.outbound)}</td><td className="p-1 font-mono">{formatQty(entry.adjust)}</td></tr>)}</tbody></table>
+                            <table className="w-full text-left"><thead className="sticky top-0 bg-gray-50 dark:bg-gray-900 text-textMuted"><tr><th className="p-1">품목</th><th className="p-1">건수</th><th className="p-1">입고 합계</th><th className="p-1">출고 합계</th><th className="p-1">품절(미충족)</th><th className="p-1">조정 합계</th></tr></thead>
+                              <tbody>{Array.from(perItem.entries()).map(([name, entry]) => <tr key={name} className="border-t border-gray-100 dark:border-gray-800"><td className="p-1">{name}</td><td className="p-1">{entry.count}</td><td className="p-1 font-mono">{formatQty(entry.inbound)}</td><td className="p-1 font-mono">{formatQty(entry.outbound)}</td><td className="p-1 font-mono text-amber-700">{entry.stockout ? formatQty(entry.stockout) : '-'}</td><td className="p-1 font-mono">{formatQty(entry.adjust)}</td></tr>)}</tbody></table>
                           </div>
                           <div className="max-h-56 overflow-auto">
                             <table className="w-full min-w-[520px] text-left"><thead className="sticky top-0 bg-gray-50 dark:bg-gray-900 text-textMuted"><tr><th className="p-1">일시</th><th className="p-1">품목</th><th className="p-1">유형</th><th className="p-1">수량</th><th className="p-1">사유</th></tr></thead>
