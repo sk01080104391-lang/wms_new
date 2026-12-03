@@ -172,36 +172,68 @@ export default function InventoryDashboard() {
   const [newZoneCapacityUnit, setNewZoneCapacityUnit] = useState('ea');
   const [newZoneSelectedItems, setNewZoneSelectedItems] = useState<string[]>([]);
   const [creatingZone, setCreatingZone] = useState(false);
+  const fetchInFlightRef = useRef(false);
+
+  const parseSafeJson = async (res: Response) => {
+    const text = await res.text();
+    try {
+      return { ok: res.ok, status: res.status, data: JSON.parse(text) as unknown, raw: text };
+    } catch {
+      return { ok: res.ok, status: res.status, data: null as unknown, raw: text };
+    }
+  };
 
   // 재고 및 구역 데이터 불러오기
-  const fetchData = useCallback(async () => {
+  const fetchData = useCallback(async (background = false) => {
     if (!user) return;
+    if (background && fetchInFlightRef.current) return;
+    fetchInFlightRef.current = true;
     const warehouseId = encodeURIComponent(user.warehouseId || 'wh_wjmals');
     try {
-      const [invRes, zoneRes, movementRes, forecastRes] = await Promise.all([
+      const [invOutcome, zoneOutcome, movementOutcome, forecastOutcome] = await Promise.allSettled([
         fetch(`/api/inventory?warehouseId=${warehouseId}`),
         fetch(`/api/zones?warehouseId=${warehouseId}`),
         fetch(`/api/inventory/movements?warehouseId=${warehouseId}&days=30`),
-        fetch(`/api/inventory/forecast?warehouseId=${warehouseId}&historyDays=1095`)
+        fetch(`/api/inventory/forecast?warehouseId=${warehouseId}&historyDays=1095`),
       ]);
-      const invData = await invRes.json();
-      const zoneData = await zoneRes.json();
-      const movementData = await movementRes.json();
-      const forecastResult = await forecastRes.json();
 
-      if (invRes.ok && Array.isArray(invData)) {
-        setItems(normalizeApiNumbers(invData));
-        setInventoryMetricsAvailable(true);
+      if (invOutcome.status === 'fulfilled') {
+        const parsed = await parseSafeJson(invOutcome.value);
+        if (parsed.ok && Array.isArray(parsed.data)) {
+          setItems(normalizeApiNumbers(parsed.data) as InventoryItem[]);
+          setInventoryMetricsAvailable(true);
+        } else {
+          setInventoryMetricsAvailable(false);
+        }
       } else {
         setInventoryMetricsAvailable(false);
       }
-      if (Array.isArray(zoneData)) setZones(normalizeApiNumbers(zoneData));
-      if (Array.isArray(movementData)) setMovementDays(normalizeApiNumbers(movementData));
-      if (forecastRes.ok && forecastResult && Array.isArray(forecastResult.items)) setForecastData(normalizeApiNumbers(forecastResult));
+
+      if (zoneOutcome.status === 'fulfilled') {
+        const parsed = await parseSafeJson(zoneOutcome.value);
+        if (parsed.ok && Array.isArray(parsed.data)) {
+          setZones(normalizeApiNumbers(parsed.data) as ZoneData[]);
+        }
+      }
+
+      if (movementOutcome.status === 'fulfilled') {
+        const parsed = await parseSafeJson(movementOutcome.value);
+        if (parsed.ok && Array.isArray(parsed.data)) {
+          setMovementDays(normalizeApiNumbers(parsed.data) as MovementDay[]);
+        }
+      }
+
+      if (forecastOutcome.status === 'fulfilled') {
+        const parsed = await parseSafeJson(forecastOutcome.value);
+        const fc = parsed.data as ForecastData | null;
+        if (parsed.ok && fc && Array.isArray(fc.items)) {
+          setForecastData(normalizeApiNumbers(fc));
+        }
+      }
     } catch (e) {
-      setInventoryMetricsAvailable(false);
       console.error(e);
     } finally {
+      fetchInFlightRef.current = false;
       setLoading(false);
     }
   }, [user]);
@@ -209,7 +241,9 @@ export default function InventoryDashboard() {
   useEffect(() => {
     if (user) {
       fetchData();
-      const timer = setInterval(fetchData, 15000);
+      const timer = setInterval(() => {
+        void fetchData(true);
+      }, 15000);
       return () => clearInterval(timer);
     }
   }, [user, fetchData]);
@@ -323,6 +357,7 @@ export default function InventoryDashboard() {
   const handleAddZone = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newZoneId.trim() || !newZoneName.trim()) return;
+    const warehouseId = user?.warehouseId || 'wh_wjmals';
     setCreatingZone(true);
     try {
       const res = await fetch('/api/zones', {
@@ -335,20 +370,34 @@ export default function InventoryDashboard() {
           capacity: Number(newZoneCapacity),
           capacityUnit: newZoneCapacityUnit.trim(),
           items: newZoneSelectedItems,
-          warehouseId: user?.warehouseId,
+          warehouseId,
         }),
       });
+      const parsed = await parseSafeJson(res);
       if (res.ok) {
+        const createdZone = parsed.data && typeof parsed.data === 'object' ? normalizeApiNumbers(parsed.data as ZoneData) : null;
+        if (createdZone?.id) {
+          setZones(prev => {
+            const exists = prev.some(z => z.id === createdZone.id);
+            const next = exists ? prev.map(z => (z.id === createdZone.id ? createdZone : z)) : [...prev, createdZone];
+            return next.sort((a, b) => a.id.localeCompare(b.id));
+          });
+        }
         setShowAddZoneModal(false);
         setNewZoneId('');
         setNewZoneName('');
         setNewZoneSelectedItems([]);
-        await fetchData();
+        setCreatingZone(false);
+        void fetchData();
       } else {
-        alert('구역 추가 실패');
+        const errMsg =
+          (parsed.data && typeof parsed.data === 'object' && 'error' in parsed.data && String((parsed.data as { error?: unknown }).error || '')) ||
+          parsed.raw ||
+          `구역 추가 실패 (${res.status})`;
+        alert(errMsg);
       }
-    } catch (e) {
-      alert('오류 발생');
+    } catch {
+      alert('오류 발생: 서버 연결 시간이 초과되었거나 네트워크 오류가 발생했습니다.');
     } finally {
       setCreatingZone(false);
     }
@@ -582,18 +631,27 @@ export default function InventoryDashboard() {
     if (!editingZone) return;
     setSavingZone(true);
     try {
-      await fetch('/api/zones', {
+      const res = await fetch('/api/zones', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...editingZone,
           items: selectedItems,
-          warehouseId: user?.warehouseId,
+          warehouseId: user?.warehouseId || 'wh_wjmals',
         }),
       });
+      const parsed = await parseSafeJson(res);
+      if (!res.ok) {
+        const errMsg =
+          (parsed.data && typeof parsed.data === 'object' && 'error' in parsed.data && String((parsed.data as { error?: unknown }).error || '')) ||
+          parsed.raw ||
+          `구역 저장 실패 (${res.status})`;
+        alert(errMsg);
+        return;
+      }
       setShowZoneModal(false);
-      fetchData();
-    } catch (e) {
+      void fetchData();
+    } catch {
       alert('구역 저장 중 오류가 발생했습니다.');
     } finally {
       setSavingZone(false);
@@ -1421,24 +1479,30 @@ export default function InventoryDashboard() {
                     이 구역에 배치할 품목 선택
                   </label>
                   <div className="grid grid-cols-2 gap-2 max-h-40 overflow-y-auto p-2 bg-gray-50 dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700">
-                    {items.map(item => {
-                      const isChecked = newZoneSelectedItems.includes(item.name);
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => toggleNewZoneItemSelection(item.name)}
-                          className={`flex items-center gap-2 p-2 rounded-lg text-left text-xs font-semibold transition-all ${
-                            isChecked
-                              ? 'bg-purple-600 text-white shadow-sm'
-                              : 'bg-white dark:bg-gray-700 text-textMain dark:text-gray-200 border border-gray-200 dark:border-gray-600 hover:bg-gray-100'
-                          }`}
-                        >
-                          <span>{isChecked ? '☑' : '☐'}</span>
-                          <span className="truncate">{item.name}</span>
-                        </button>
-                      );
-                    })}
+                    {items.length === 0 ? (
+                      <p className="col-span-2 text-[11px] text-textMuted px-2 py-2">
+                        등록된 재고 품목이 없습니다. 먼저 재고를 등록(또는 리포트 화면에서 엑셀 &quot;✓ 승인 → 승인 확정&quot;)한 뒤 구역 편집에서 품목을 배치할 수 있습니다.
+                      </p>
+                    ) : (
+                      items.map(item => {
+                        const isChecked = newZoneSelectedItems.includes(item.name);
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => toggleNewZoneItemSelection(item.name)}
+                            className={`flex items-center gap-2 p-2 rounded-lg text-left text-xs font-semibold transition-all ${
+                              isChecked
+                                ? 'bg-purple-600 text-white shadow-sm'
+                                : 'bg-white dark:bg-gray-700 text-textMain dark:text-gray-200 border border-gray-200 dark:border-gray-600 hover:bg-gray-100'
+                            }`}
+                          >
+                            <span>{isChecked ? '☑' : '☐'}</span>
+                            <span className="truncate">{item.name}</span>
+                          </button>
+                        );
+                      })
+                    )}
                   </div>
                 </div>
 

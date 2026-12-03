@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { backendUnavailableResponse, getRustApiUrl } from '../../../lib/rustApi';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 async function proxyToRust(req: NextRequest, method: string, url: URL): Promise<NextResponse> {
   const targetUrl = `${getRustApiUrl()}${url.pathname}${url.search}`;

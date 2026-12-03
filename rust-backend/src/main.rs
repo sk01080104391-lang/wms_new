@@ -29,9 +29,28 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use uuid::Uuid;
 
 #[derive(Clone)]
+struct ForecastCacheEntry {
+    histories: Vec<Vec<(chrono::NaiveDate, Decimal)>>,
+    results: Vec<ForecastModelResult>,
+}
+
+#[derive(Clone)]
 struct AppState {
     db: Option<PgPool>,
     jwt_secret: String,
+    forecast_cache: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, ForecastCacheEntry>>>,
+    forecast_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl AppState {
+    fn new(db: Option<PgPool>, jwt_secret: String) -> Self {
+        Self {
+            db,
+            jwt_secret,
+            forecast_cache: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            forecast_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -274,6 +293,7 @@ const FORECAST_ORIGIN_STEP_DAYS: usize = 5;
 const FORECAST_MIN_TRAINING_SAMPLES: usize = 60;
 type DemandForest = RandomForestRegressor<f64, f64, DenseMatrix<f64>, Vec<f64>>;
 
+#[derive(Clone)]
 struct ForecastModelResult {
     predictions: Vec<Option<Decimal>>,
     baseline_predictions: Vec<Option<Decimal>>,
@@ -778,7 +798,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     });
-    let state = AppState { db, jwt_secret };
+    let state = AppState::new(db, jwt_secret);
     let protected_routes = Router::new()
         .route("/health", get(health))
         .route(
@@ -2373,8 +2393,8 @@ fn fit_demand_forest(features: &[Vec<f64>], targets: &[f64]) -> Option<DemandFor
         &matrix,
         &targets.to_vec(),
         RandomForestRegressorParameters::default()
-            .with_n_trees(48)
-            .with_max_depth(10)
+            .with_n_trees(24)
+            .with_max_depth(8)
             .with_min_samples_leaf(3)
             .with_seed(42),
     )
@@ -2392,7 +2412,13 @@ fn evaluate_demand_forest(
     let mut validation_baseline = Vec::new();
     let mut validation_items = Vec::new();
 
-    let train_step = if horizon <= 1 { 3 } else { FORECAST_ORIGIN_STEP_DAYS };
+    let train_step = if horizon <= 1 {
+        4
+    } else if horizon <= 7 {
+        FORECAST_ORIGIN_STEP_DAYS
+    } else {
+        7
+    };
     for (item_index, history) in histories.iter().enumerate() {
         let validation_days = FORECAST_VALIDATION_DAYS.min(
             history.len().saturating_sub(FORECAST_LOOKBACK_DAYS + horizon),
@@ -2567,19 +2593,28 @@ async fn list_inventory_forecast(
               LEFT JOIN inventory_movements m ON m.inventory_item_id = i.id
              WHERE i.warehouse_id = $1 AND i.archived_at IS NULL
              GROUP BY i.id
+         ),
+         daily_outbound AS (
+            SELECT m.inventory_item_id, m.created_at::date AS day,
+                   COALESCE(SUM(-m.quantity_delta), 0)::numeric AS outbound
+              FROM inventory_movements m
+              JOIN item_coverage c ON c.id = m.inventory_item_id
+             WHERE m.movement_type = 'outbound'
+               AND m.created_at::date >= GREATEST(c.coverage_start, current_date - ($2::int - 1))
+               AND m.created_at::date < current_date
+             GROUP BY m.inventory_item_id, m.created_at::date
          )
          SELECT c.id, c.name, c.unit, c.safe, c.safety_stock_mode, c.safety_stock_prompted, c.safety_stock_lead_time_days, c.safety_stock_service_level, calendar.day::date AS day,
-                COALESCE(SUM(CASE WHEN m.movement_type = 'outbound' THEN -m.quantity_delta ELSE 0 END), 0)::numeric AS outbound
+                COALESCE(d.outbound, 0)::numeric AS outbound
            FROM item_coverage c
            CROSS JOIN LATERAL generate_series(
                GREATEST(c.coverage_start, current_date - ($2::int - 1)),
                current_date - interval '1 day',
                interval '1 day'
            ) AS calendar(day)
-           LEFT JOIN inventory_movements m ON m.inventory_item_id = c.id
-                AND m.created_at >= calendar.day
-                AND m.created_at < calendar.day + interval '1 day'
-          GROUP BY c.id, c.name, c.unit, c.safe, c.safety_stock_mode, c.safety_stock_prompted, c.safety_stock_lead_time_days, c.safety_stock_service_level, calendar.day
+           LEFT JOIN daily_outbound d
+             ON d.inventory_item_id = c.id
+            AND d.day = calendar.day::date
           ORDER BY c.name, calendar.day",
     ).bind(&warehouse_id).bind(model_history_days).fetch_all(&db).await.map_err(internal_error)?;
 
@@ -2613,14 +2648,58 @@ async fn list_inventory_forecast(
     let rf_results = if histories.is_empty() {
         Vec::new()
     } else {
-        tokio::task::spawn_blocking(move || {
-            horizons
-                .iter()
-                .map(|horizon| evaluate_demand_forest(&histories, *horizon))
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        let cache_key = format!("{warehouse_id}:{model_history_days}");
+        let cached = state
+            .forecast_cache
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .get(&cache_key)
+                    .filter(|entry| entry.histories == histories)
+                    .map(|entry| entry.results.clone())
+            });
+        if let Some(results) = cached {
+            results
+        } else {
+            let _guard = state.forecast_lock.lock().await;
+            let cached_after_lock = state
+                .forecast_cache
+                .read()
+                .ok()
+                .and_then(|guard| {
+                    guard
+                        .get(&cache_key)
+                        .filter(|entry| entry.histories == histories)
+                        .map(|entry| entry.results.clone())
+                });
+            if let Some(results) = cached_after_lock {
+                results
+            } else {
+                let compute_histories = histories.clone();
+                let results = tokio::task::spawn_blocking(move || {
+                    horizons
+                        .iter()
+                        .map(|horizon| evaluate_demand_forest(&compute_histories, *horizon))
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+                if let Ok(mut guard) = state.forecast_cache.write() {
+                    if guard.len() >= 16 && !guard.contains_key(&cache_key) {
+                        guard.clear();
+                    }
+                    guard.insert(
+                        cache_key,
+                        ForecastCacheEntry {
+                            histories,
+                            results: results.clone(),
+                        },
+                    );
+                }
+                results
+            }
+        }
     };
 
     let rf_active = rf_results
@@ -2821,7 +2900,7 @@ async fn list_inventory_forecast(
     };
 
     Ok(Json(serde_json::json!({
-        "model": if rf_active { "SmartCore Random Forest (48 trees, 90d lookback)" } else { "28-day moving-average baseline" },
+        "model": if rf_active { "SmartCore Random Forest (24 trees, 90d lookback)" } else { "28-day moving-average baseline" },
         "modelType": if rf_active { "random_forest" } else { "baseline_regression" },
         "baselineModel": "28-day moving-average",
         "forecastHorizonDays": HOLDOUT_DAYS,
@@ -3284,10 +3363,7 @@ mod tests {
         assert!(calculate_safety_stock(&history, 7, Decimal::new(95, 2)).unwrap() > Decimal::ZERO);
         transaction.commit().await.unwrap();
         let result = list_inventory_forecast(
-            axum::extract::State(AppState {
-                db: Some(pool.clone()),
-                jwt_secret: String::new(),
-            }),
+            axum::extract::State(AppState::new(Some(pool.clone()), String::new())),
             axum::extract::Query(ForecastQuery {
                 warehouse_id: Some("test".into()),
                 history_days: Some(1095),
@@ -3332,7 +3408,7 @@ mod tests {
                 .bind(uuid::Uuid::new_v4()).bind(item).execute(&mut *transaction).await.unwrap();
         }
         transaction.commit().await.unwrap();
-        let state = AppState { db: Some(pool.clone()), jwt_secret: String::new() };
+        let state = AppState::new(Some(pool.clone()), String::new());
         let query = |before, before_id| MovementQuery {
             warehouse_id: Some("test".into()), days: None, operator: None, source: None,
             movement_type: None, item: None, limit: Some(2), item_id: Some(first), before, before_id,
@@ -3405,7 +3481,7 @@ mod tests {
             status: "APPROVED".into(),
             warehouse_id: Some("test".into()),
         };
-        let state = || AppState { db: Some(pool.clone()), jwt_secret: String::new() };
+        let state = || AppState::new(Some(pool.clone()), String::new());
 
         let duplicate_result = submit_movement_import(
             axum::extract::State(state()),
