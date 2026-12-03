@@ -111,11 +111,20 @@ export default function BarcodeScannerPage() {
   const [manualCaptureBusy, setManualCaptureBusy] = useState(false);
   const [labelFormat, setLabelFormat] = useState<LabelFormat>('1d');
   const [labelPreview, setLabelPreview] = useState<{ svg: string | null; error: string }>({ svg: null, error: '' });
+  const [pendingCameraScan, setPendingCameraScan] = useState<{
+    item: InventoryItem;
+    direction: 'inbound' | 'outbound';
+    scannedCode: string;
+    amount: string;
+    unitKey: UnitKey;
+  } | null>(null);
+  const [confirmingCameraScan, setConfirmingCameraScan] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const scanTimerRef = useRef<number | null>(null);
   const lastScanRef = useRef<{ value: string; at: number }>({ value: '', at: 0 });
+  const pendingCameraScanRef = useRef(false);
   const busyRef = useRef(false);
   const scanHandlerRef = useRef<(raw: string, fromCamera: boolean) => void>(() => {});
   const manualScanRef = useRef<(() => Promise<boolean>) | null>(null);
@@ -218,6 +227,7 @@ export default function BarcodeScannerPage() {
           return true;
         };
         const report = (rawValue: string) => {
+          if (pendingCameraScanRef.current) return;
           const value = rawValue.trim();
           const now = Date.now();
           if (!value || (lastScanRef.current.value === value && now - lastScanRef.current.at < 2500)) return;
@@ -240,7 +250,7 @@ export default function BarcodeScannerPage() {
           }
         };
         manualScanRef.current = async () => {
-          if (scanning || cancelled || video.readyState < HTMLMediaElement.HAVE_ENOUGH_DATA || !video.videoWidth) return false;
+          if (pendingCameraScanRef.current || scanning || cancelled || video.readyState < HTMLMediaElement.HAVE_ENOUGH_DATA || !video.videoWidth) return false;
           scanning = true;
           setManualCaptureBusy(true);
           try {
@@ -259,7 +269,7 @@ export default function BarcodeScannerPage() {
           }
         };
         const scanFrame = async () => {
-          if (scanning || cancelled || video.readyState < HTMLMediaElement.HAVE_ENOUGH_DATA || !video.videoWidth) return;
+          if (pendingCameraScanRef.current || scanning || cancelled || video.readyState < HTMLMediaElement.HAVE_ENOUGH_DATA || !video.videoWidth) return;
           scanning = true;
           try {
             if (nativeDetector) {
@@ -388,7 +398,7 @@ export default function BarcodeScannerPage() {
     startScanAdjustmentQueue();
   };
 
-  // 바코드/QR/품목명 검색. 정확히 일치하면 scanMode에 따라 입출고까지 자동 처리한다.
+  // 바코드/QR/품목명 검색. 카메라 자동 입출고 모드는 확인 팝업을 거쳐 처리한다.
   const handleScan = (rawQuery: string, fromCamera: boolean) => {
     const query = rawQuery.replace(/[\u0000-\u001f\u007f]/g, '').trim();
     if (!query) return;
@@ -404,6 +414,20 @@ export default function BarcodeScannerPage() {
     setSelectedItem(matched);
     const text = `'${matched.name}' (${matched.barcode || matched.id}) 인식 완료`;
     if (found.exact && scanMode !== 'select') {
+      if (fromCamera) {
+        pendingCameraScanRef.current = true;
+        const itemUnits = getUnitOptions(matched);
+        const preferredUnit = itemUnits.some((option) => option.key === adjustUnit) ? adjustUnit : 'base';
+        setPendingCameraScan({
+          item: matched,
+          direction: scanMode,
+          scannedCode: query,
+          amount: amountNumber > 0 ? adjustAmount : '1',
+          unitKey: preferredUnit,
+        });
+        setLastScan({ type: 'success', text: `${text} — ${scanMode === 'inbound' ? '입고' : '출고'} 확인 대기 중` });
+        return;
+      }
       setBarcodeInput('');
       enqueueScanAdjustment(scanMode, matched);
     } else {
@@ -413,6 +437,44 @@ export default function BarcodeScannerPage() {
     }
   };
   scanHandlerRef.current = (raw, fromCamera) => handleScan(raw, fromCamera);
+
+  const dismissPendingCameraScan = () => {
+    if (pendingCameraScan) {
+      lastScanRef.current = { value: pendingCameraScan.scannedCode, at: Date.now() };
+      setLastScan({
+        type: 'success',
+        text: `'${pendingCameraScan.item.name}' 품목을 선택했습니다 (자동 입출고 취소됨).`,
+      });
+    }
+    pendingCameraScanRef.current = false;
+    setPendingCameraScan(null);
+  };
+
+  const confirmPendingCameraScan = async () => {
+    if (!pendingCameraScan || confirmingCameraScan) return;
+    const parsedQty = Number(pendingCameraScan.amount);
+    if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+      setUpdateMsg({ type: 'error', text: '변동 수량을 입력하세요. 0보다 큰 숫자여야 합니다.' });
+      return;
+    }
+    setConfirmingCameraScan(true);
+    try {
+      const updated = await handleStockAdjust(
+        pendingCameraScan.direction,
+        pendingCameraScan.item,
+        false,
+        parsedQty,
+        pendingCameraScan.unitKey,
+      );
+      if (updated) {
+        lastScanRef.current = { value: pendingCameraScan.scannedCode, at: Date.now() };
+        pendingCameraScanRef.current = false;
+        setPendingCameraScan(null);
+      }
+    } finally {
+      setConfirmingCameraScan(false);
+    }
+  };
 
   const handleSearch = (query: string) => handleScan(query, false);
 
@@ -431,15 +493,19 @@ export default function BarcodeScannerPage() {
     direction: 'inbound' | 'outbound',
     target: InventoryItem | null = selectedItem,
     fromScan = false,
+    overrideAmount?: number,
+    overrideUnitKey?: UnitKey,
   ): Promise<InventoryItem | null> => {
     if (!target || busyRef.current) return null;
     const options = getUnitOptions(target);
-    const unitOption = options.find((option) => option.key === adjustUnit) || options[0];
-    if (!Number.isFinite(amountNumber) || amountNumber <= 0) {
+    const effectiveUnitKey = overrideUnitKey ?? adjustUnit;
+    const effectiveAmount = overrideAmount ?? amountNumber;
+    const unitOption = options.find((option) => option.key === effectiveUnitKey) || options[0];
+    if (!Number.isFinite(effectiveAmount) || effectiveAmount <= 0) {
       setUpdateMsg({ type: 'error', text: '변동 수량을 입력하세요. 0보다 큰 숫자여야 합니다.' });
       return null;
     }
-    const baseQuantity = amountNumber * unitOption.multiplier;
+    const baseQuantity = effectiveAmount * unitOption.multiplier;
     if (direction === 'outbound' && baseQuantity > target.current + 1e-9) {
       setUpdateMsg({ type: 'error', text: `현재 재고(${formatQty(target.current)} ${target.unit})보다 많이 출고할 수 없습니다.` });
       return null;
@@ -451,7 +517,7 @@ export default function BarcodeScannerPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: target.id,
-          quantity: amountNumber,
+          quantity: effectiveAmount,
           quantityUnit: unitOption.name,
           warehouseId: user?.warehouseId,
           movementType: direction,
@@ -464,7 +530,7 @@ export default function BarcodeScannerPage() {
         const updated = normalizeApiNumbers(body) as Partial<InventoryItem>;
         setSelectedItem((prev) => (prev && prev.id === target.id ? { ...prev, ...updated } : prev));
         setItems((prev) => prev.map((item) => (item.id === target.id ? { ...item, ...updated } : item)));
-        const actionText = `${formatQty(amountNumber)} ${unitOption.name} ${direction === 'inbound' ? '입고' : '출고'}`;
+        const actionText = `${formatQty(effectiveAmount)} ${unitOption.name} ${direction === 'inbound' ? '입고' : '출고'}`;
         const message = `[${target.name}] ${actionText} 처리 완료! (현재 재고: ${formatQty(updated.current ?? target.current)} ${target.unit})`;
         if (!fromScan) {
           setUpdateMsg({ type: 'success', text: message });
@@ -580,7 +646,7 @@ export default function BarcodeScannerPage() {
       </div>
 
       {/* Alert Banner */}
-      {updateMsg && (updateMsg.type === 'error' || scanMode === 'select') && (
+      {updateMsg && (
         <div
           className={`p-4 rounded-2xl border text-sm font-semibold flex items-center justify-between transition-all ${
             updateMsg.type === 'success'
@@ -714,7 +780,7 @@ export default function BarcodeScannerPage() {
               </div>
               {scanMode !== 'select' && (
                 <p className="text-[11px] text-amber-700 dark:text-amber-400">
-                  아래 변동 수량·단위({amountNumber > 0 ? formatQty(amountNumber) : '미입력'} {activeUnit?.name || ''})만큼 인식할 때마다 자동으로 {scanMode === 'inbound' ? '입고' : '출고'}됩니다.
+                  카메라 스캔 시에는 인식 후 확인 창에서 한 번 더 물어보고 {scanMode === 'inbound' ? '입고' : '출고'} 처리합니다. (바코드 리더기 입력은 {amountNumber > 0 ? formatQty(amountNumber) : '미입력'} {activeUnit?.name || ''} 즉시 처리)
                 </p>
               )}
               {lastScan && (lastScan.type === 'error' || scanMode === 'select') && (
@@ -999,6 +1065,142 @@ export default function BarcodeScannerPage() {
           )}
         </div>
       </div>
+
+      {/* Camera Scan Confirmation Modal */}
+      {pendingCameraScan && (() => {
+        const options = getUnitOptions(pendingCameraScan.item);
+        const unitOption = options.find((opt) => opt.key === pendingCameraScan.unitKey) || options[0];
+        const parsedQty = Number(pendingCameraScan.amount);
+        const baseDelta = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty * unitOption.multiplier : 0;
+        const projected = pendingCameraScan.direction === 'inbound'
+          ? pendingCameraScan.item.current + baseDelta
+          : pendingCameraScan.item.current - baseDelta;
+        const isInsufficient = pendingCameraScan.direction === 'outbound' && projected < -1e-9;
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+            <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-5">
+              <div className="flex items-start justify-between gap-3 border-b border-gray-100 dark:border-gray-800 pb-4">
+                <div>
+                  <span className={`inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold mb-1.5 ${
+                    pendingCameraScan.direction === 'inbound'
+                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                      : 'bg-red-100 text-red-800 dark:bg-red-950/50 dark:text-red-300'
+                  }`}>
+                    카메라 인식 완료 · {pendingCameraScan.direction === 'inbound' ? '입고 확인' : '출고 확인'}
+                  </span>
+                  <h3 className="text-lg font-extrabold text-gray-900 dark:text-white break-words">
+                    {pendingCameraScan.item.name}
+                  </h3>
+                  <p className="text-xs font-mono text-textMuted mt-0.5">
+                    인식 코드: {pendingCameraScan.item.barcode || pendingCameraScan.scannedCode}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="rounded-2xl bg-gray-50 dark:bg-gray-800 p-3">
+                  <span className="text-textMuted block mb-1">현재 재고</span>
+                  <strong className="text-base font-black text-gray-900 dark:text-white">
+                    {formatQty(pendingCameraScan.item.current)} {pendingCameraScan.item.unit}
+                  </strong>
+                </div>
+                <div className="rounded-2xl bg-gray-50 dark:bg-gray-800 p-3">
+                  <span className="text-textMuted block mb-1">처리 후 예상 재고</span>
+                  <strong className={`text-base font-black ${isInsufficient ? 'text-red-600' : 'text-primary'}`}>
+                    {baseDelta > 0 ? `${formatQty(Math.max(0, projected))} ${pendingCameraScan.item.unit}` : '수량 확인 필요'}
+                  </strong>
+                </div>
+              </div>
+
+              <div className="space-y-3 text-xs">
+                <div className="grid grid-cols-2 gap-2">
+                  {([
+                    ['inbound', '입고 (+)'],
+                    ['outbound', '출고 (-)'],
+                  ] as const).map(([dir, label]) => (
+                    <button
+                      key={dir}
+                      type="button"
+                      onClick={() => setPendingCameraScan((prev) => (prev ? { ...prev, direction: dir } : prev))}
+                      className={`py-2 rounded-xl font-bold border transition-all ${
+                        pendingCameraScan.direction === dir
+                          ? dir === 'inbound'
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : 'bg-red-600 text-white border-red-600'
+                          : 'bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 border-gray-200 dark:border-gray-700'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="font-semibold text-textMuted">
+                    처리 수량
+                    <input
+                      type="number"
+                      min="0.000001"
+                      step="any"
+                      value={pendingCameraScan.amount}
+                      onChange={(e) => setPendingCameraScan((prev) => (prev ? { ...prev, amount: e.target.value } : prev))}
+                      className="mt-1 w-full rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 px-3 py-2 text-sm font-mono text-gray-900 dark:text-white"
+                    />
+                  </label>
+                  <label className="font-semibold text-textMuted">
+                    단위
+                    <select
+                      value={unitOption.key}
+                      onChange={(e) => setPendingCameraScan((prev) => (prev ? { ...prev, unitKey: e.target.value as UnitKey } : prev))}
+                      className="mt-1 w-full rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-white"
+                    >
+                      {options.map((opt) => (
+                        <option key={opt.key} value={opt.key}>
+                          {opt.key === 'base' ? opt.name : `${opt.name} (${formatQty(opt.multiplier)}${pendingCameraScan.item.unit})`}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                {isInsufficient && (
+                  <p className="text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                    현재 재고({formatQty(pendingCameraScan.item.current)} {pendingCameraScan.item.unit})보다 많이 출고할 수 없습니다.
+                  </p>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-gray-100 dark:border-gray-800">
+                <button
+                  type="button"
+                  onClick={dismissPendingCameraScan}
+                  disabled={confirmingCameraScan}
+                  className="px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 text-xs font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-50"
+                >
+                  취소 (품목만 선택)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void confirmPendingCameraScan()}
+                  disabled={confirmingCameraScan || baseDelta <= 0 || isInsufficient}
+                  className={`px-5 py-2.5 rounded-xl text-xs font-bold text-white disabled:opacity-50 transition-all ${
+                    pendingCameraScan.direction === 'inbound'
+                      ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : 'bg-red-600 hover:bg-red-700'
+                  }`}
+                >
+                  {confirmingCameraScan
+                    ? '처리 중...'
+                    : pendingCameraScan.direction === 'inbound'
+                    ? '입고 처리 확정'
+                    : '출고 처리 확정'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
