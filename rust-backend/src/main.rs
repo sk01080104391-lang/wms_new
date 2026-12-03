@@ -616,6 +616,8 @@ struct CreateDelivery {
 #[derive(Deserialize)]
 struct DeliveryQuery {
     id: Option<Uuid>,
+    #[serde(alias = "restoreStock")]
+    restore_stock: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -3154,13 +3156,14 @@ mod tests {
         calculate_zone_occupancy, classify_stock, delivery_warehouse_scope,
         evaluate_demand_forest, find_zone_item_conflict, list_inventory_forecast,
         list_inventory_ledger, load_safety_stock_history, next_delivery_state,
-        normalize_zone_items, rebuild_movement_balances, replay_movement_balances,
-        safety_stock_data_is_eligible, submit_movement_import, AnalysisResult, AppState,
-        ApprovedMovementInsert, AuthenticatedUser, ForecastQuery, HistoricalMovementImport,
-        HistoricalMovementRow, MovementQuery, StatusCode, VisualFeatures,
+        normalize_zone_items, parse_delivery_line_items, rebuild_movement_balances,
+        replay_movement_balances, safety_stock_data_is_eligible, submit_movement_import,
+        AnalysisResult, AppState, ApprovedMovementInsert, AuthenticatedUser, ForecastQuery,
+        HistoricalMovementImport, HistoricalMovementRow, MovementQuery, StatusCode, VisualFeatures,
     };
     use chrono::Datelike;
     use rust_decimal::Decimal;
+    use uuid::Uuid;
 
     #[test]
     fn vision_result_serializes_structured_visual_features() {
@@ -3715,6 +3718,35 @@ mod tests {
             rebuild_movement_balances(Decimal::from(5), &[Decimal::from(10)]),
             Err(None)
         );
+    }
+
+    #[test]
+    fn parse_delivery_line_items_merges_and_validates() {
+        let id_b = Uuid::parse_str("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap();
+        let id_a = Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap();
+        let raw = serde_json::json!([
+            { "itemId": id_b.to_string(), "itemName": "아이템B", "quantity": "3" },
+            { "itemId": id_a.to_string(), "itemName": "아이템A", "quantity": 2 },
+            { "itemId": id_b.to_string(), "itemName": "아이템B", "quantity": "1.5" }
+        ]);
+        let parsed = parse_delivery_line_items(&raw).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                (id_a, "아이템A".to_string(), Decimal::from(2)),
+                (id_b, "아이템B".to_string(), Decimal::new(45, 1)),
+            ]
+        );
+
+        let zero_qty = serde_json::json!([
+            { "itemId": id_a.to_string(), "itemName": "아이템A", "quantity": 0 }
+        ]);
+        assert!(parse_delivery_line_items(&zero_qty).is_err());
+
+        let bad_uuid = serde_json::json!([
+            { "itemId": "not-a-uuid", "itemName": "아이템A", "quantity": 1 }
+        ]);
+        assert!(parse_delivery_line_items(&bad_uuid).is_err());
     }
 }
 
@@ -4777,32 +4809,16 @@ async fn create_delivery(
             .map_err(internal_error)?;
 
             if safety_mode == "auto" {
-                let daily = load_safety_stock_history(&mut transaction, *item_id)
-                    .await
-                    .map_err(internal_error)?;
-                let active_days = daily.iter().filter(|value| **value > Decimal::ZERO).count();
-                if safety_stock_data_is_eligible(daily.len(), active_days) {
-                    if let Some(recommended) =
-                        calculate_safety_stock(&daily, lead_time_days, service_level)
-                    {
-                        let (st, st_label, d_text, rec) =
-                            classify_stock(next_current, recommended, &unit);
-                        sqlx::query(
-                            "UPDATE inventory_items SET safe=$1,status=$2,status_label=$3,diff_text=$4,recommendation=$5,updated_at=now()
-                             WHERE id=$6 AND warehouse_id=$7",
-                        )
-                        .bind(recommended)
-                        .bind(st)
-                        .bind(st_label)
-                        .bind(d_text)
-                        .bind(rec)
-                        .bind(item_id)
-                        .bind(&warehouse_id)
-                        .execute(&mut *transaction)
-                        .await
-                        .map_err(internal_error)?;
-                    }
-                }
+                refresh_auto_safety_stock(
+                    &mut transaction,
+                    *item_id,
+                    &warehouse_id,
+                    next_current,
+                    &unit,
+                    lead_time_days,
+                    service_level,
+                )
+                .await?;
             }
 
             sqlx::query(
@@ -4864,6 +4880,103 @@ async fn create_delivery(
     Ok((StatusCode::CREATED, Json(row)))
 }
 
+fn parse_delivery_line_items(value: &Value) -> Result<Vec<(Uuid, String, Decimal)>, (StatusCode, String)> {
+    let entries = value.as_array().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "운송장의 출고 품목 정보가 올바르지 않습니다.".to_string(),
+        )
+    })?;
+    let mut merged: std::collections::BTreeMap<Uuid, (String, Decimal)> =
+        std::collections::BTreeMap::new();
+    for entry in entries {
+        let item_id_str = entry
+            .get("itemId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "운송장의 출고 품목 ID 정보가 누락되었습니다.".to_string(),
+                )
+            })?;
+        let item_id = Uuid::parse_str(item_id_str).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "운송장의 출고 품목 ID 형식이 올바르지 않습니다.".to_string(),
+            )
+        })?;
+        let item_name = entry
+            .get("itemName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let quantity = entry
+            .get("quantity")
+            .and_then(|v| serde_json::from_value::<Decimal>(v.clone()).ok())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "운송장의 출고 수량 정보가 올바르지 않습니다.".to_string(),
+                )
+            })?;
+        if quantity <= Decimal::ZERO {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "운송장의 출고 수량은 0보다 커야 합니다.".to_string(),
+            ));
+        }
+        merged
+            .entry(item_id)
+            .and_modify(|(existing_name, total_qty)| {
+                if existing_name.is_empty() && !item_name.is_empty() {
+                    *existing_name = item_name.clone();
+                }
+                *total_qty += quantity;
+            })
+            .or_insert((item_name, quantity));
+    }
+    Ok(merged
+        .into_iter()
+        .map(|(id, (name, qty))| (id, name, qty))
+        .collect())
+}
+
+async fn refresh_auto_safety_stock(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    item_id: Uuid,
+    warehouse_id: &str,
+    current_qty: Decimal,
+    unit: &str,
+    lead_time_days: i32,
+    service_level: Decimal,
+) -> Result<(), (StatusCode, String)> {
+    let daily = load_safety_stock_history(transaction, item_id)
+        .await
+        .map_err(internal_error)?;
+    let active_days = daily.iter().filter(|value| **value > Decimal::ZERO).count();
+    if safety_stock_data_is_eligible(daily.len(), active_days) {
+        if let Some(recommended) = calculate_safety_stock(&daily, lead_time_days, service_level) {
+            let (st, st_label, d_text, rec) = classify_stock(current_qty, recommended, unit);
+            sqlx::query(
+                "UPDATE inventory_items SET safe=$1,status=$2,status_label=$3,diff_text=$4,recommendation=$5,updated_at=now()
+                 WHERE id=$6 AND warehouse_id=$7",
+            )
+            .bind(recommended)
+            .bind(st)
+            .bind(st_label)
+            .bind(d_text)
+            .bind(rec)
+            .bind(item_id)
+            .bind(warehouse_id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(internal_error)?;
+        }
+    }
+    Ok(())
+}
+
 async fn delete_delivery(
     State(state): State<AppState>,
     Query(query): Query<DeliveryQuery>,
@@ -4874,21 +4987,178 @@ async fn delete_delivery(
         .id
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "id가 필요합니다.".to_string()))?;
     let warehouse_scope = delivery_warehouse_scope(&user)?;
-    let result = sqlx::query(
-        "DELETE FROM delivery_tracking WHERE id = $1 AND ($2::text IS NULL OR warehouse_id = $2)",
+    let restore_stock = query.restore_stock.unwrap_or(false);
+
+    if !restore_stock {
+        let result = sqlx::query(
+            "DELETE FROM delivery_tracking WHERE id = $1 AND ($2::text IS NULL OR warehouse_id = $2)",
+        )
+        .bind(id)
+        .bind(warehouse_scope)
+        .execute(&db)
+        .await
+        .map_err(internal_error)?;
+        if result.rows_affected() == 0 {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "배송 항목을 찾을 수 없습니다.".to_string(),
+            ));
+        }
+        return Ok(Json(serde_json::json!({
+            "success": true,
+            "restoredStock": false
+        })));
+    }
+
+    let mut transaction = db.begin().await.map_err(internal_error)?;
+    let delivery_row = sqlx::query_as::<_, (String, String, String, bool, Value)>(
+        "SELECT warehouse_id, invoice_no, carrier_name, deduct_stock, line_items
+         FROM delivery_tracking
+         WHERE id = $1 AND ($2::text IS NULL OR warehouse_id = $2)
+         FOR UPDATE",
     )
     .bind(id)
     .bind(warehouse_scope)
-    .execute(&db)
+    .fetch_optional(&mut *transaction)
     .await
-    .map_err(internal_error)?;
-    if result.rows_affected() == 0 {
-        return Err((
+    .map_err(internal_error)?
+    .ok_or_else(|| {
+        (
             StatusCode::NOT_FOUND,
             "배송 항목을 찾을 수 없습니다.".to_string(),
+        )
+    })?;
+
+    let (warehouse_id, invoice_no, carrier_name, deduct_stock, line_items_val) = delivery_row;
+    if !deduct_stock {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "재고 출고 연동이 적용되지 않은 배송건은 재고를 복원할 수 없습니다.".to_string(),
         ));
     }
-    Ok(Json(serde_json::json!({ "success": true })))
+
+    let restore_items = parse_delivery_line_items(&line_items_val)?;
+    if restore_items.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "복원할 출고 품목 내역이 없습니다.".to_string(),
+        ));
+    }
+
+    let movement_note = format!("운송장 취소 재고 복원 ({carrier_name} {invoice_no})");
+    let mut restored_summaries: Vec<Value> = Vec::with_capacity(restore_items.len());
+
+    for (item_id, snap_name, quantity) in &restore_items {
+        let existing = sqlx::query_as::<_, (String, Decimal, Decimal, String, String, i32, Decimal)>(
+            "SELECT name, current, safe, unit, safety_stock_mode, safety_stock_lead_time_days, safety_stock_service_level
+             FROM inventory_items WHERE id = $1 AND warehouse_id = $2 AND archived_at IS NULL FOR UPDATE",
+        )
+        .bind(item_id)
+        .bind(&warehouse_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| {
+            let label = if snap_name.is_empty() {
+                item_id.to_string()
+            } else {
+                snap_name.clone()
+            };
+            (
+                StatusCode::CONFLICT,
+                format!(
+                    "삭제되었거나 보관 처리된 품목({label})이 포함되어 재고를 자동 복원할 수 없습니다. 품목 복구 후 진행하거나 목록만 삭제해주세요."
+                ),
+            )
+        })?;
+
+        let (item_name_db, current_qty, safe_qty, unit, safety_mode, lead_time_days, service_level) = existing;
+        let next_current = current_qty + *quantity;
+        let (status, status_label, diff_text, recommendation) =
+            classify_stock(next_current, safe_qty, &unit);
+
+        sqlx::query(
+            "UPDATE inventory_items SET current=$1,status=$2,status_label=$3,diff_text=$4,recommendation=$5,updated_at=now()
+             WHERE id=$6 AND warehouse_id=$7",
+        )
+        .bind(next_current)
+        .bind(status)
+        .bind(status_label)
+        .bind(diff_text)
+        .bind(recommendation)
+        .bind(item_id)
+        .bind(&warehouse_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(internal_error)?;
+
+        sqlx::query(
+            "INSERT INTO inventory_movements (warehouse_id,inventory_item_id,item_name,movement_type,quantity_delta,balance_after,note,source,actor_id,actor_email)
+             VALUES ($1,$2,$3,'adjustment',$4,$5,$6,'delivery_cancel',$7,$8)",
+        )
+        .bind(&warehouse_id)
+        .bind(item_id)
+        .bind(&item_name_db)
+        .bind(*quantity)
+        .bind(next_current)
+        .bind(&movement_note)
+        .bind(&user.id)
+        .bind(&user.email)
+        .execute(&mut *transaction)
+        .await
+        .map_err(internal_error)?;
+
+        if safety_mode == "auto" {
+            refresh_auto_safety_stock(
+                &mut transaction,
+                *item_id,
+                &warehouse_id,
+                next_current,
+                &unit,
+                lead_time_days,
+                service_level,
+            )
+            .await?;
+        }
+
+        sqlx::query(
+            "INSERT INTO inventory_audit_events (warehouse_id,actor_id,actor_email,action,entity_type,entity_id,before_data,after_data,reason,source)
+             VALUES ($1,$2,$3,'delivery_cancel','inventory_item',$4,$5,$6,$7,'delivery_cancel')",
+        )
+        .bind(&warehouse_id)
+        .bind(&user.id)
+        .bind(&user.email)
+        .bind(item_id.to_string())
+        .bind(serde_json::json!({"current": current_qty, "invoiceNo": &invoice_no}))
+        .bind(serde_json::json!({"current": next_current, "delta": *quantity, "invoiceNo": &invoice_no}))
+        .bind(&movement_note)
+        .execute(&mut *transaction)
+        .await
+        .map_err(internal_error)?;
+
+        restored_summaries.push(serde_json::json!({
+            "itemId": item_id,
+            "itemName": item_name_db,
+            "quantity": quantity,
+            "unit": unit,
+            "balanceAfter": next_current,
+        }));
+    }
+
+    sqlx::query("DELETE FROM delivery_tracking WHERE id = $1 AND warehouse_id = $2")
+        .bind(id)
+        .bind(&warehouse_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(internal_error)?;
+
+    transaction.commit().await.map_err(internal_error)?;
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "restoredStock": true,
+        "restoredCount": restored_summaries.len(),
+        "restoredItems": restored_summaries
+    })))
 }
 
 async fn advance_delivery(

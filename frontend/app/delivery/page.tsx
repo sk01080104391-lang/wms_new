@@ -3,7 +3,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { 
   Truck, Package, Search, Plus, Trash2, RefreshCw, CheckCircle2, 
-  Clock, ArrowRight, MapPin, AlertCircle, Sparkles, ChevronRight, X, Info, Radio
+  Clock, ArrowRight, MapPin, AlertCircle, Sparkles, ChevronRight, X, Info, Radio,
+  AlertTriangle, RotateCcw
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAuth } from '../../context/AuthContext';
@@ -135,7 +136,8 @@ function getStepIndex(statusCode: string): number {
 
 export default function DeliveryManagementPage() {
   const { user } = useAuth();
-  const isAdmin = user?.role === '관리자';
+  const isAdmin =
+    user?.role === '관리자' || user?.role === '총괄' || user?.role === '서버 관리자';
 
   const [deliveries, setDeliveries] = useState<DeliveryItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -159,8 +161,12 @@ export default function DeliveryManagementPage() {
   const [trackingId, setTrackingId] = useState<string | null>(null);
   const [trackingError, setTrackingError] = useState<{ id: string; message: string } | null>(null);
 
-  // 상세 모달
+  // 상세 모달 & 취소/삭제 모달
   const [selectedItem, setSelectedItem] = useState<DeliveryItem | null>(null);
+  const [cancelTarget, setCancelTarget] = useState<DeliveryItem | null>(null);
+  const [canceling, setCanceling] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [cancelNotice, setCancelNotice] = useState<string | null>(null);
 
   const fetchInventoryOptions = useCallback(async () => {
     setInventoryLoading(true);
@@ -340,19 +346,65 @@ export default function DeliveryManagementPage() {
     }
   };
 
-  // 삭제 (즉시 UI반영)
-  const handleDelete = async (id: string, invoiceNo: string) => {
-    if (!confirm(`운송장 [${invoiceNo}] 배송건을 목록에서 삭제하시겠습니까?\n(이미 차감된 재고 입출고 장부 기록은 유지됩니다.)`)) return;
-    setDeliveries(prev => prev.filter(item => item.id !== id));
+  const handleOpenCancelModal = (item: DeliveryItem) => {
+    setCancelError(null);
+    setCancelTarget(item);
+  };
+
+  // 운송장 취소(재고 복원) 또는 목록 삭제
+  const handleConfirmDelete = async (restoreStock: boolean) => {
+    if (!cancelTarget || canceling) return;
+    const target = cancelTarget;
+    const targetLineItems = parseLineItems(target.line_items);
+    setCanceling(true);
+    setCancelError(null);
+
     try {
-      const res = await fetch(`/api/delivery?id=${id}`, { method: 'DELETE' });
+      const qs = restoreStock
+        ? `id=${encodeURIComponent(target.id)}&restoreStock=true`
+        : `id=${encodeURIComponent(target.id)}`;
+      const res = await fetch(`/api/delivery?${qs}`, { method: 'DELETE' });
+      const rawText = await res.text();
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {}
+
       if (!res.ok) {
-        throw new Error('삭제 실패');
+        const msg =
+          (parsed && typeof parsed.error === 'string' && parsed.error) ||
+          rawText ||
+          '운송장 삭제에 실패했습니다.';
+        setCancelError(msg);
+        return;
+      }
+
+      setDeliveries((prev) => prev.filter((item) => item.id !== target.id));
+      if (selectedItem?.id === target.id) {
+        setSelectedItem(null);
+      }
+      setCancelTarget(null);
+
+      if (restoreStock) {
+        const summary = targetLineItems
+          .map((entry) => `${entry.itemName} +${formatQty(entry.quantity)}${entry.unit || ''}`)
+          .join(', ');
+        setCancelNotice(
+          summary
+            ? `운송장 [${target.invoice_no}] 취소 및 재고 복원이 완료되었습니다. (${summary})`
+            : `운송장 [${target.invoice_no}] 취소 및 재고 복원이 완료되었습니다.`
+        );
+        void fetchInventoryOptions();
+      } else {
+        setCancelNotice(
+          `운송장 [${target.invoice_no}] 배송건이 목록에서 삭제되었습니다. (재고 변동 없음)`
+        );
       }
       fetchDeliveries(false);
     } catch (e) {
-      alert(e instanceof Error ? e.message : '삭제 실패');
-      fetchDeliveries(false);
+      setCancelError(e instanceof Error ? e.message : '운송장 삭제 중 오류가 발생했습니다.');
+    } finally {
+      setCanceling(false);
     }
   };
 
@@ -546,6 +598,27 @@ export default function DeliveryManagementPage() {
           </div>
         </div>
       </div>
+
+      {/* 취소/삭제 결과 알림 배너 */}
+      {cancelNotice && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-2xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/90 dark:bg-emerald-950/30 px-4 py-3 text-xs sm:text-sm text-emerald-800 dark:text-emerald-200"
+        >
+          <div className="flex items-center gap-2">
+            <CheckCircle2 size={16} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
+            <span className="font-medium">{cancelNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCancelNotice(null)}
+            className="p-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 rounded-lg"
+            aria-label="알림 닫기"
+          >
+            <X size={15} />
+          </button>
+        </div>
+      )}
 
       {/* 배송 목록 카드 리스트 */}
       <div className="flex flex-col gap-4">
@@ -744,11 +817,12 @@ export default function DeliveryManagementPage() {
 
                     {isAdmin && (
                       <button
-                        onClick={() => handleDelete(item.id, item.invoice_no)}
-                        className="p-1.5 text-textMuted hover:text-red-500 hover:bg-red-50 rounded-xl text-xs transition-colors"
-                        title="배송건 삭제"
+                        onClick={() => handleOpenCancelModal(item)}
+                        className="px-2.5 py-1.5 text-red-600 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/30 border border-transparent hover:border-red-200 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1"
+                        title={item.deduct_stock ? '운송장 취소 (재고 복원) / 삭제' : '배송건 삭제'}
                       >
-                        <Trash2 size={15} />
+                        <Trash2 size={14} />
+                        {item.deduct_stock ? '취소/삭제' : ''}
                       </button>
                     )}
                   </div>
@@ -1075,6 +1149,144 @@ export default function DeliveryManagementPage() {
             </motion.div>
           </div>
         )}
+      </AnimatePresence>
+
+      {/* 운송장 취소 / 삭제 확인 모달 */}
+      <AnimatePresence>
+        {cancelTarget && (() => {
+          const targetLineItems = parseLineItems(cancelTarget.line_items);
+          const canRestoreStock = Boolean(cancelTarget.deduct_stock) && targetLineItems.length > 0;
+          const isAlreadyMovingOrDelivered =
+            cancelTarget.status_code !== 'AT_PICKUP' && cancelTarget.status_code !== 'PREPARING';
+
+          return (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.95 }}
+                className="bg-white dark:bg-gray-900 rounded-2xl max-w-md w-full p-6 shadow-2xl border border-gray-100 dark:border-gray-800"
+              >
+                <div className="flex justify-between items-start gap-3 pb-4 border-b border-gray-100 dark:border-gray-800">
+                  <div>
+                    <span className="text-xs font-bold text-red-600">{cancelTarget.carrier_name}</span>
+                    <h3 className="text-lg font-bold text-textMain dark:text-white mt-0.5">
+                      운송장 취소 및 삭제
+                    </h3>
+                    <p className="text-xs text-textMuted font-mono mt-0.5">
+                      운송장: {cancelTarget.invoice_no}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={canceling}
+                    onClick={() => setCancelTarget(null)}
+                    className="p-1 text-gray-400 hover:text-gray-600 rounded-lg disabled:opacity-50"
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+
+                <div className="py-4 space-y-3 text-xs">
+                  <div className="rounded-xl bg-gray-50 dark:bg-gray-800/70 border border-gray-200/80 dark:border-gray-700 p-3 space-y-2">
+                    <div className="flex items-center justify-between text-textMuted">
+                      <span>수령인 · 품목</span>
+                      <span className="font-semibold text-textMain dark:text-white">
+                        {cancelTarget.receiver_name} · {cancelTarget.item_name}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-textMuted">
+                      <span>현재 진행 상태</span>
+                      <span className="font-bold text-primary">{cancelTarget.status}</span>
+                    </div>
+                    {targetLineItems.length > 0 && (
+                      <div className="pt-2 border-t border-gray-200 dark:border-gray-700">
+                        <p className="text-[11px] font-semibold text-textMuted mb-1.5">
+                          연동된 출고 품목 내역
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {targetLineItems.map((entry, idx) => (
+                            <span
+                              key={`${entry.itemId}-${idx}`}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 text-[11px] font-semibold text-textMain dark:text-gray-200"
+                            >
+                              {entry.itemName} · {formatQty(entry.quantity)}{entry.unit || ''}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {isAlreadyMovingOrDelivered && (
+                    <div className="flex items-start gap-2 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3 text-amber-800 dark:text-amber-200">
+                      <AlertTriangle size={16} className="shrink-0 mt-0.5 text-amber-600" />
+                      <p className="leading-relaxed">
+                        이미 <strong>{cancelTarget.status}</strong> 단계의 배송건입니다. 택배 회수 또는 반품 입고가 실제로 확인된 경우에만 재고 복원을 선택하세요.
+                      </p>
+                    </div>
+                  )}
+
+                  {canRestoreStock ? (
+                    <div className="flex items-start gap-2 rounded-xl border border-blue-100 dark:border-blue-900 bg-blue-50/70 dark:bg-blue-950/25 p-3 text-blue-900 dark:text-blue-200">
+                      <RotateCcw size={15} className="shrink-0 mt-0.5 text-primary" />
+                      <p className="leading-relaxed">
+                        <strong>운송장 취소 (재고 복원)</strong>을 선택하면 위 수량만큼 현재 재고가 즉시 복원되고, 입출고 장부에 <strong>운송장 취소 재고 복원</strong> 조정 기록이 남습니다.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="flex items-start gap-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/50 p-3 text-textMuted">
+                      <Info size={15} className="shrink-0 mt-0.5" />
+                      <p className="leading-relaxed">
+                        재고 출고 연동이 적용되지 않은 배송건이므로 중복 복원 방지를 위해 <strong>목록에서만 삭제</strong>됩니다.
+                      </p>
+                    </div>
+                  )}
+
+                  {cancelError && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2 rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/30 p-3 text-red-700 dark:text-red-300"
+                    >
+                      <AlertCircle size={15} className="shrink-0 mt-0.5" />
+                      <p className="leading-relaxed">{cancelError}</p>
+                    </div>
+                  )}
+                </div>
+
+                <div className="pt-3 border-t border-gray-100 dark:border-gray-800 flex flex-wrap justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={canceling}
+                    onClick={() => setCancelTarget(null)}
+                    className="px-3.5 py-2 rounded-xl border border-gray-200 dark:border-gray-700 text-xs font-semibold text-textMuted hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-50"
+                  >
+                    닫기
+                  </button>
+                  <button
+                    type="button"
+                    disabled={canceling}
+                    onClick={() => handleConfirmDelete(false)}
+                    className="px-3.5 py-2 rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/40 text-xs font-semibold disabled:opacity-50"
+                  >
+                    {canceling ? '처리 중...' : canRestoreStock ? '목록만 삭제 (재고 유지)' : '목록에서 삭제'}
+                  </button>
+                  {canRestoreStock && (
+                    <button
+                      type="button"
+                      disabled={canceling}
+                      onClick={() => handleConfirmDelete(true)}
+                      className="px-4 py-2 rounded-xl bg-primary hover:bg-blue-600 text-white text-xs font-semibold shadow-sm flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <RotateCcw size={14} className={canceling ? 'animate-spin' : ''} />
+                      {canceling ? '복원 중...' : '운송장 취소 (재고 복원)'}
+                    </button>
+                  )}
+                </div>
+              </motion.div>
+            </div>
+          );
+        })()}
       </AnimatePresence>
 
     </div>
