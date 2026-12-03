@@ -190,7 +190,7 @@ export default function DeliveryManagementPage() {
         return;
       }
       setListError('');
-      setDeliveries(Array.isArray(data) ? data : []);
+      setDeliveries(Array.isArray(data) ? normalizeApiNumbers(data) : []);
     } catch (e) {
       console.error(e);
       setListError('배송 서버에 연결할 수 없습니다. 잠시 후 다시 시도해주세요.');
@@ -313,7 +313,7 @@ export default function DeliveryManagementPage() {
       });
 
       if (res.ok) {
-        const newDoc = await res.json();
+        const newDoc = normalizeApiNumbers(await res.json());
         if (newDoc && newDoc.invoice_no) {
           setDeliveries(prev => [newDoc, ...prev]);
         }

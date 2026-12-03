@@ -112,6 +112,12 @@ async function readApiResponse<T>(response: Response, fallback: string): Promise
   }
 }
 
+function formatPercent(value: number | string | null | undefined, fallback = '측정 불가', digits = 1): string {
+  if (value == null || value === '') return fallback;
+  const num = Number(value);
+  return Number.isFinite(num) ? `${num.toFixed(digits)}%` : fallback;
+}
+
 function getOutboundTrend(rows: MovementDay[]) {
   const active = rows.filter((row) => row.movementCount > 0);
   if (active.length < 2) return '실제 변동 데이터가 2일 이상 쌓이면 출고 추세를 계산합니다.';
@@ -1274,12 +1280,12 @@ export default function InventoryDashboard() {
         <div className="grid gap-4 md:grid-cols-3">
           <div className="border border-gray-200 dark:border-gray-800 rounded-xl p-4">
             <p className="text-xs text-textMuted">7일 AI 예측 오차 (WAPE)</p>
-            <p className="mt-2 text-lg font-bold">{forecastData?.wapePct == null ? '측정 불가' : `${forecastData.wapePct.toFixed(1)}%`}</p>
-            <p className="text-xs text-textMuted">AI 학습모델 대비 28일 평균 기준선 · 검증 {forecastData?.validationSamples ?? 0}개 · 개선 {forecastData?.relativeImprovementPct == null ? '측정 불가' : `${forecastData.relativeImprovementPct.toFixed(1)}%`}</p>
+            <p className="mt-2 text-lg font-bold">{formatPercent(forecastData?.wapePct)}</p>
+            <p className="text-xs text-textMuted">AI 학습모델 대비 28일 평균 기준선 · 검증 {forecastData?.validationSamples ?? 0}개 · 개선 {formatPercent(forecastData?.relativeImprovementPct)}</p>
           </div>
           <div className="border border-gray-200 dark:border-gray-800 rounded-xl p-4">
             <p className="text-xs text-textMuted">품절률 KPI</p>
-            <p className="mt-2 text-lg font-bold">{forecastData?.stockoutRatePct == null ? '산출 불가' : `${forecastData.stockoutRatePct.toFixed(1)}%`}</p>
+            <p className="mt-2 text-lg font-bold">{formatPercent(forecastData?.stockoutRatePct, '산출 불가')}</p>
             <p className="text-xs text-textMuted">{forecastData?.stockoutMetricReason || '품절로 처리하지 못한 주문이나 출고 요청 기록이 없습니다.'}</p>
             <p className="mt-2 text-xs font-semibold">현재 재고 0 품목 비율: {!inventoryMetricsAvailable || items.length === 0 ? '측정 불가' : `${(items.filter((item) => item.current === 0).length / items.length * 100).toFixed(1)}% (${items.filter((item) => item.current === 0).length}/${items.length})`}</p>
             <p className="text-[11px] text-textMuted">현재 시점의 품목 비율이며, 주문 미충족 기준 품절률과 구분해 표시합니다.</p>
@@ -1299,7 +1305,7 @@ export default function InventoryDashboard() {
             <thead className="text-textMuted"><tr><th className="py-2">예측 기간</th><th>AI WAPE</th><th>28일 평균 WAPE</th><th>AI 개선</th><th>표본</th></tr></thead>
             <tbody>{[1, 7, 30].map((days) => {
               const result = forecastData?.horizonBacktests?.find((entry) => entry.horizonDays === days);
-              return <tr key={days} className="border-t border-gray-100 dark:border-gray-800"><td className="py-2">{days}일</td><td>{result?.wapePct == null ? '측정 불가' : `${result.wapePct.toFixed(1)}%`}</td><td>{result?.baselineWapePct == null ? '측정 불가' : `${result.baselineWapePct.toFixed(1)}%`}</td><td>{result?.relativeImprovementPct == null ? '측정 불가' : `${result.relativeImprovementPct.toFixed(1)}%`}</td><td>{result?.sampleCount ?? 0}건</td></tr>;
+              return <tr key={days} className="border-t border-gray-100 dark:border-gray-800"><td className="py-2">{days}일</td><td>{formatPercent(result?.wapePct)}</td><td>{formatPercent(result?.baselineWapePct)}</td><td>{formatPercent(result?.relativeImprovementPct)}</td><td>{result?.sampleCount ?? 0}건</td></tr>;
             })}</tbody>
           </table>
           <p className="text-[11px] text-textMuted">최근 3년 출고 이력으로 학습하고 마지막 180일을 학습에서 제외해 검증합니다. WAPE는 전체 출고량 대비 절대 오차이며, 개선율은 28일 평균 기준선 대비 오차 감소 비율입니다. 0 출고일도 오차에 포함합니다.</p>
@@ -1307,7 +1313,7 @@ export default function InventoryDashboard() {
         </div>
         <div className="border-b border-gray-200 dark:border-gray-800 pb-3 text-xs">
           <strong>
-            적시 출고율: {forecastData?.onTimeDispatchRatePct == null ? '산출 불가' : `${forecastData.onTimeDispatchRatePct.toFixed(1)}% (${forecastData.onTimeDispatchCount ?? 0}/${forecastData.totalSlaDispatchCount ?? 0}건)`}
+            적시 출고율: {forecastData?.onTimeDispatchRatePct == null ? '산출 불가' : `${formatPercent(forecastData.onTimeDispatchRatePct, '산출 불가')} (${forecastData.onTimeDispatchCount ?? 0}/${forecastData.totalSlaDispatchCount ?? 0}건)`}
           </strong>
           <p className="mt-1 text-textMuted">
             {forecastData?.onTimeDispatchReason || '평일 14:00 이전 주문은 당일 18:00, 이후·주말 주문은 다음 영업일 18:00 기준입니다. 배송 관리에서 운송장을 등록하면 자동 계산됩니다.'}

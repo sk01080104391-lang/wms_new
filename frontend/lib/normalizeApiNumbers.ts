@@ -23,6 +23,11 @@ const decimalFields = new Set([
   'baselineWapePct',
   'relativeImprovementPct',
   'stockoutRatePct',
+  'stockoutUnits',
+  'onTimeDispatchRatePct',
+  'quantity',
+  'openingBalance',
+  'targetBalance',
   'mapePct',
   'accuracyPct',
 ]);
