@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
-import { BrowserMultiFormatReader } from '@zxing/browser';
+import { BrowserMultiFormatReader, BrowserQRCodeSvgWriter } from '@zxing/browser';
 import JsBarcode from 'jsbarcode';
 import {
   Camera,
@@ -43,6 +43,41 @@ interface InventoryItem {
 
 type UnitKey = 'base' | 'package' | 'pallet';
 type ScanMode = 'select' | 'inbound' | 'outbound';
+type LabelFormat = '1d' | '2d';
+
+function renderLabelBarcodeSvg(barcodeText: string, format: LabelFormat): { svg: string | null; error: string } {
+  if (!barcodeText) return { svg: null, error: '라벨에 사용할 바코드 값이 없습니다.' };
+  try {
+    if (format === '2d') {
+      const writer = new BrowserQRCodeSvgWriter();
+      const svgEl = writer.write(barcodeText, 160, 160);
+      const bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      bg.setAttribute('width', '100%');
+      bg.setAttribute('height', '100%');
+      bg.setAttribute('fill', '#ffffff');
+      svgEl.insertBefore(bg, svgEl.firstChild);
+      svgEl.setAttribute('width', '100%');
+      svgEl.setAttribute('height', '100%');
+      return { svg: svgEl.outerHTML, error: '' };
+    }
+    const barcodeSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    JsBarcode(barcodeSvg, barcodeText, {
+      format: 'CODE128',
+      displayValue: false,
+      margin: 6,
+      background: '#ffffff',
+      lineColor: '#111111',
+    });
+    return { svg: barcodeSvg.outerHTML, error: '' };
+  } catch {
+    return {
+      svg: null,
+      error: format === '1d'
+        ? '1D(CODE128) 바코드는 영문·숫자·기본 기호만 지원합니다. 한글·특수문자는 2D QR 바코드를 선택하세요.'
+        : '2D QR 바코드 라벨을 생성하지 못했습니다.',
+    };
+  }
+}
 
 function escapeHtml(value: string) {
   return value.replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character] || character);
@@ -74,6 +109,8 @@ export default function BarcodeScannerPage() {
   const [barcodeMode, setBarcodeMode] = useBarcodeMode();
   const [barcodeDraft, setBarcodeDraft] = useState('');
   const [manualCaptureBusy, setManualCaptureBusy] = useState(false);
+  const [labelFormat, setLabelFormat] = useState<LabelFormat>('1d');
+  const [labelPreview, setLabelPreview] = useState<{ svg: string | null; error: string }>({ svg: null, error: '' });
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
@@ -471,24 +508,49 @@ export default function BarcodeScannerPage() {
     setUpdateMsg({ type: 'error', text: '바코드를 생성하지 못했습니다. 다시 시도하세요.' });
   };
 
+  useEffect(() => {
+    if (!selectedItem?.barcode) {
+      setLabelPreview({ svg: null, error: '' });
+      return;
+    }
+    setLabelPreview(renderLabelBarcodeSvg(selectedItem.barcode, labelFormat));
+  }, [selectedItem?.barcode, labelFormat]);
+
   const printLabel = () => {
-    if (!selectedItem) return;
-    const labelWindow = window.open('', '_blank', 'width=460,height=320');
+    if (!selectedItem?.barcode) return;
+    const barcodeText = selectedItem.barcode;
+    const { svg, error } = renderLabelBarcodeSvg(barcodeText, labelFormat);
+    if (!svg) {
+      setUpdateMsg({ type: 'error', text: error || '라벨에 사용할 바코드 값을 확인해주세요.' });
+      return;
+    }
+    const labelWindow = window.open('', '_blank', 'width=480,height=340');
     if (!labelWindow) {
       setUpdateMsg({ type: 'error', text: '라벨 창이 차단되었습니다. 팝업 허용 후 다시 시도하세요.' });
       return;
     }
-    const barcodeText = selectedItem.barcode || selectedItem.id;
-    const barcodeSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    try {
-      JsBarcode(barcodeSvg, barcodeText, { format: 'CODE128', displayValue: false, margin: 0 });
-    } catch {
-      labelWindow.close();
-      setUpdateMsg({ type: 'error', text: '라벨에 사용할 바코드 값을 확인해주세요.' });
+    const is2d = labelFormat === '2d';
+    const bodyHtml = is2d
+      ? `<div class="label label-2d"><div class="qr-box">${svg.replace('<svg ', '<svg class="barcode-2d" ')}</div><div class="info-2d"><div class="badge">2D QR LABEL</div><div class="name">${escapeHtml(selectedItem.name)}</div><div class="meta">현재 ${formatQty(selectedItem.current)} ${escapeHtml(selectedItem.unit)}</div><div class="code">${escapeHtml(barcodeText)}</div></div></div>`
+      : `<div class="label"><div class="name">${escapeHtml(selectedItem.name)}</div><div class="meta">현재 ${formatQty(selectedItem.current)} ${escapeHtml(selectedItem.unit)} · 1D CODE128</div>${svg.replace('<svg ', '<svg class="barcode" ')}<div class="code">${escapeHtml(barcodeText)}</div></div>`;
+    labelWindow.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(selectedItem.name)} 라벨</title><style>body{font-family:Arial,sans-serif;margin:0;padding:24px;color:#111}.label{width:78mm;min-height:42mm;border:1px solid #111;padding:5mm;box-sizing:border-box}.label-2d{display:flex;align-items:center;gap:4mm}.qr-box{width:28mm;height:28mm;flex-shrink:0}.barcode-2d{width:100%;height:100%;display:block}.info-2d{min-width:0;flex:1}.badge{font-size:9px;font-weight:700;letter-spacing:.05em;color:#555;margin-bottom:4px}.name{font-size:16px;font-weight:700;margin-bottom:4px;word-break:keep-all}.code{font:11px monospace;margin-top:6px;word-break:break-all}.meta{font-size:11px;color:#333;margin-bottom:4px}.barcode{width:100%;height:48px;display:block}@media print{@page{size:88mm 52mm;margin:0}body{padding:4mm}.label{border:0}}</style></head><body>${bodyHtml}<script>window.onload=()=>window.print();</script></body></html>`);
+    labelWindow.document.close();
+  };
+
+  const downloadLabelSvg = () => {
+    if (!selectedItem?.barcode) return;
+    const { svg, error } = renderLabelBarcodeSvg(selectedItem.barcode, labelFormat);
+    if (!svg) {
+      setUpdateMsg({ type: 'error', text: error || 'SVG 라벨을 생성하지 못했습니다.' });
       return;
     }
-    labelWindow.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(selectedItem.name)} 라벨</title><style>body{font-family:Arial,sans-serif;margin:0;padding:24px;color:#111}.label{width:78mm;min-height:42mm;border:1px solid #111;padding:5mm;box-sizing:border-box}.name{font-size:18px;font-weight:700;margin-bottom:8px}.code{font:12px monospace;margin-top:8px}.meta{font-size:11px;color:#333}.barcode{width:100%;height:48px}@media print{@page{size:88mm 52mm;margin:0}body{padding:4mm}.label{border:0}}</style></head><body><div class="label"><div class="name">${escapeHtml(selectedItem.name)}</div><div class="meta">현재 ${formatQty(selectedItem.current)} ${escapeHtml(selectedItem.unit)}</div>${barcodeSvg.outerHTML.replace('<svg ', '<svg class="barcode" ')}<div class="code">${escapeHtml(barcodeText)}</div></div><script>window.onload=()=>window.print();</script></body></html>`);
-    labelWindow.document.close();
+    const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${selectedItem.name}-${labelFormat}-label.svg`;
+    link.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -760,8 +822,89 @@ export default function BarcodeScannerPage() {
                 )}
               </div>
 
-              <div className="flex justify-end">
-                <button onClick={printLabel} disabled={!selectedItem.barcode} title={selectedItem.barcode ? '' : '바코드를 먼저 등록하세요'} className="inline-flex items-center gap-2 rounded-lg border border-gray-300 dark:border-gray-700 px-3 py-2 text-xs font-bold disabled:opacity-50"><BarcodeIcon className="h-4 w-4" />라벨 인쇄</button>
+              <div className="rounded-2xl border border-gray-100 dark:border-gray-800 p-4 space-y-3 bg-gray-50/50 dark:bg-gray-800/30">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-bold text-gray-800 dark:text-gray-200 mr-1">라벨 형식:</span>
+                    {([
+                      ['1d', '1D 바코드 (CODE128)'],
+                      ['2d', '2D 바코드 (QR)'],
+                    ] as const).map(([fmt, label]) => (
+                      <button
+                        key={fmt}
+                        type="button"
+                        onClick={() => setLabelFormat(fmt)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition-all ${
+                          labelFormat === fmt
+                            ? 'bg-primary text-white border-primary shadow-sm'
+                            : 'bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-300 border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800'
+                        }`}
+                      >
+                        {fmt === '2d' ? <QrCode className="w-3.5 h-3.5" /> : <BarcodeIcon className="w-3.5 h-3.5" />}
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={downloadLabelSvg}
+                      disabled={!selectedItem.barcode}
+                      title={selectedItem.barcode ? '선택한 형식의 SVG 파일 저장' : '바코드를 먼저 등록하세요'}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-1.5 text-xs font-bold hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-50"
+                    >
+                      SVG 저장
+                    </button>
+                    <button
+                      type="button"
+                      onClick={printLabel}
+                      disabled={!selectedItem.barcode}
+                      title={selectedItem.barcode ? '' : '바코드를 먼저 등록하세요'}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-gray-900 dark:bg-white text-white dark:text-gray-900 px-3 py-1.5 text-xs font-bold hover:opacity-90 disabled:opacity-50"
+                    >
+                      {labelFormat === '2d' ? <QrCode className="h-3.5 w-3.5" /> : <BarcodeIcon className="h-3.5 w-3.5" />}
+                      라벨 인쇄
+                    </button>
+                  </div>
+                </div>
+
+                {selectedItem.barcode ? (
+                  labelPreview.svg ? (
+                    <div className="bg-white text-gray-900 border border-gray-200 rounded-xl p-4 flex items-center justify-center">
+                      {labelFormat === '2d' ? (
+                        <div className="flex items-center gap-4 w-full max-w-sm">
+                          <div
+                            className="w-28 h-28 shrink-0 border border-gray-200 rounded-lg overflow-hidden bg-white"
+                            dangerouslySetInnerHTML={{ __html: labelPreview.svg }}
+                          />
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <span className="inline-block text-[10px] font-bold uppercase tracking-wider text-gray-500">2D QR LABEL</span>
+                            <p className="text-sm font-bold text-gray-900 break-words">{selectedItem.name}</p>
+                            <p className="text-xs text-gray-600">현재 {formatQty(selectedItem.current)} {selectedItem.unit}</p>
+                            <p className="text-xs font-mono text-gray-800 break-all">{selectedItem.barcode}</p>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="w-full max-w-sm space-y-1 text-center">
+                          <p className="text-sm font-bold text-gray-900">{selectedItem.name}</p>
+                          <div
+                            className="w-full [&>svg]:w-full [&>svg]:h-16 [&>svg]:mx-auto"
+                            dangerouslySetInnerHTML={{ __html: labelPreview.svg }}
+                          />
+                          <p className="text-xs font-mono text-gray-800 break-all">{selectedItem.barcode}</p>
+                        </div>
+                      )}
+                    </div>
+                  ) : labelPreview.error ? (
+                    <p className="text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                      {labelPreview.error}
+                    </p>
+                  ) : null
+                ) : (
+                  <p className="text-xs text-textMuted">
+                    위에서 바코드를 생성하거나 등록하면 1D / 2D 라벨 미리보기와 인쇄가 활성화됩니다.
+                  </p>
+                )}
               </div>
 
               {/* Stock Numbers Display */}
